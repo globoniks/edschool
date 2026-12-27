@@ -5,9 +5,9 @@ import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
 
 export default function ParentNotices() {
-  const { data: announcements, isLoading } = useQuery({
+  const { data: announcements, isLoading, error } = useQuery({
     queryKey: ['announcements'],
-    queryFn: () => api.get('/announcements').then((res) => res.data).catch(() => []),
+    queryFn: () => api.get('/announcements').then((res) => res.data),
   });
 
   if (isLoading) {
@@ -18,19 +18,18 @@ export default function ParentNotices() {
     );
   }
 
-  // Count all announcements as unread for now (since read status is not tracked per user)
-  const unreadCount = announcements?.length || 0;
-
   return (
     <div className="pb-20 md:pb-0">
       <div className="mb-6">
         <h1 className="text-2xl font-bold text-gray-900">Notices & Announcements</h1>
         <p className="text-sm text-gray-600 mt-1">
-          {unreadCount > 0 ? `${unreadCount} unread notice${unreadCount !== 1 ? 's' : ''}` : 'All caught up!'}
+          News from the school
         </p>
       </div>
 
-      {announcements && announcements.length > 0 ? (
+      {error ? (
+        <p role="alert" className="card text-red-700">{error.message}</p>
+      ) : announcements && announcements.length > 0 ? (
         <div className="space-y-4">
           {announcements.map((announcement: any) => (
             <div
@@ -52,7 +51,7 @@ export default function ParentNotices() {
                       <span className="badge bg-red-100 text-red-800">Important</span>
                     )}
                   </div>
-                  <p className="text-gray-700 mb-3">{announcement.content}</p>
+                  <p className="text-gray-700 mb-3 whitespace-pre-wrap">{announcement.content}</p>
                   <div className="flex items-center justify-between">
                     <span className="text-xs text-gray-500">
                       {new Date(announcement.createdAt).toLocaleDateString()}

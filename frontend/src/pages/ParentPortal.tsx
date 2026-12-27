@@ -7,21 +7,16 @@ import { useRoleUI } from '../hooks/useRoleUI';
 import {
   Calendar,
   DollarSign,
-  FileText,
   BookOpen,
-  MessageSquare,
   Bell,
   TrendingUp,
   Bus,
-  Video,
   Image as ImageIcon,
   Clock,
-  Download,
-  Printer,
   School,
   AlertCircle,
 } from 'lucide-react';
-import LoadingSpinner from '../components/LoadingSpinner';
+import { formatDay } from '../utils/dates';
 import { SkeletonCard } from '../components/Skeleton';
 import MetricCard from '../components/MetricCard';
 import FeatureCard from '../components/FeatureCard';
@@ -51,11 +46,6 @@ export default function ParentPortal() {
   const { data: announcements } = useQuery({
     queryKey: ['announcements'],
     queryFn: () => api.get('/announcements?limit=10').then((res) => res.data).catch(() => []),
-  });
-
-  const { data: holidays } = useQuery({
-    queryKey: ['holidays'],
-    queryFn: () => api.get('/holidays').then((res) => res.data).catch(() => []),
   });
 
   if (isLoading) {
@@ -118,16 +108,7 @@ export default function ParentPortal() {
   const totalPendingFees = activeChild?.fees?.totalPending || 0;
   const pendingFeesCount = activeChild?.fees?.pendingCount || 0;
 
-  // Calculate upcoming holidays
-  const upcomingHolidays = holidays?.filter((h: any) => {
-    const holidayDate = new Date(h.date);
-    return holidayDate >= new Date();
-  }) || [];
-  const nextHoliday = upcomingHolidays.sort((a: any, b: any) =>
-    new Date(a.date).getTime() - new Date(b.date).getTime()
-  )[0];
-
-  const unreadNotices = announcements?.length || 0;
+  const noticeCount = announcements?.length || 0;
 
   return (
     <RoleBasedLayout className="pb-20 md:pb-0">
@@ -205,10 +186,10 @@ export default function ParentPortal() {
           {/* Attendance */}
           <MetricCard
             title="Attendance"
-            value={`${activeChild?.attendance?.percentage || 0}%`}
+            value={activeChild?.attendance?.totalCount ? `${activeChild.attendance.percentage}%` : '—'}
             icon={Calendar}
             color="blue"
-            subtitle={`${activeChild?.attendance?.presentCount || 0} of ${activeChild?.attendance?.totalCount || 0} days`}
+            subtitle={activeChild?.attendance?.totalCount ? `${activeChild.attendance.presentCount} of ${activeChild.attendance.totalCount} days` : 'Not marked yet'}
             href="/app/parent/attendance"
           />
         </div>
@@ -232,7 +213,7 @@ export default function ParentPortal() {
                 onClick={() => navigate('/app/parent/fees')}
                 className="btn btn-primary"
               >
-                Pay Now
+                View fees
               </button>
             </div>
             {activeChild?.fees?.dues && activeChild.fees.dues.length > 0 && (
@@ -242,7 +223,7 @@ export default function ParentPortal() {
                     <div>
                       <p className="font-medium text-gray-900">{fee.feeStructureName}</p>
                       <p className="text-xs text-gray-600">
-                        Due: {new Date(fee.dueDate).toLocaleDateString()}
+                        Due: {formatDay(fee.dueDate)}
                       </p>
                     </div>
                     <div className="text-right">
@@ -270,11 +251,10 @@ export default function ParentPortal() {
           />
           <MetricCard
             title="Notices"
-            value={unreadNotices}
+            value={noticeCount}
             icon={Bell}
             color="purple"
-            subtitle="Unread announcements"
-            badge={unreadNotices > 0 ? unreadNotices : undefined}
+            subtitle="From the school"
             href="/app/parent/notices"
           />
         </div>
@@ -304,13 +284,6 @@ export default function ParentPortal() {
             href="/app/parent/bus"
             compact
           />
-          <FeatureCard
-            title="Subject Videos"
-            icon={Video}
-            color="purple"
-            href="/app/parent/videos"
-            compact
-          />
         </div>
       </RoleSection>
 
@@ -318,10 +291,10 @@ export default function ParentPortal() {
       <RoleSection priority="low" className="mb-6">
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 md:gap-5">
           <FeatureCard
-            title="Event Gallery"
+            title="Class photos"
             icon={ImageIcon}
             color="green"
-            href="/app/parent/gallery"
+            href="/app/class-moments"
             compact
           />
           <FeatureCard
@@ -336,13 +309,6 @@ export default function ParentPortal() {
             icon={Clock}
             color="yellow"
             href="/app/parent/timetable"
-            compact
-          />
-          <FeatureCard
-            title="Downloads"
-            icon={Download}
-            color="gray"
-            href="/app/parent/downloads"
             compact
           />
         </div>

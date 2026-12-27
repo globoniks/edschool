@@ -1,25 +1,45 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
+import { HomeworkStatus, type Prisma } from '@prisma/client';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
+import { requireStudent, studentScope, teacherIdOf } from '../utils/accessScope.js';
 import { appUrl, APP_ROUTES } from '../utils/appUrl.js';
-import { getTeacherAccessibleClasses, getParentAccessibleStudents } from '../utils/permissions.js';
+import { ensureSubmissions, subjectNames } from '../utils/homeworkSubmissions.js';
 import { sendPushToUsers } from '../utils/pushNotification.js';
+import { queryEnum, queryString, zDate, zText } from '../utils/validation.js';
 
 const createHomeworkSchema = z.object({
-  classId: z.string(),
-  subjectId: z.string().optional(),
-  title: z.string(),
-  description: z.string().optional(),
-  attachments: z.array(z.string()).optional(),
-  dueDate: z.string().transform((str) => new Date(str)),
+  classId: z.string().min(1),
+  subjectId: zText,
+  title: z.string().trim().min(1),
+  description: zText,
+  attachments: z.array(z.string()).max(20).optional(),
+  dueDate: zDate,
 });
 
-const submitHomeworkSchema = z.object({
-  submission: z.string().optional(),
-  attachments: z.array(z.string()).optional(),
+const evaluateSchema = z.object({
+  marks: z.number().min(0).max(1000).nullable().optional(),
+  remarks: zText,
+  /** SUBMITTED ticks the work as handed in without marking it; PENDING undoes that. */
+  status: z.enum(['PENDING', 'SUBMITTED', 'EVALUATED']).default('EVALUATED'),
 });
+
+const homeworkInclude = {
+  class: true,
+  teacher: { select: { id: true, firstName: true, lastName: true } },
+  // Every pupil has a row from the start, so count only work actually handed in.
+  _count: { select: { submissions: { where: { status: { in: ['SUBMITTED', 'EVALUATED'] } } } } },
+} satisfies Prisma.HomeworkInclude;
+
+async function withSubjects<T extends { subjectId: string | null }>(rows: T[]) {
+  const names = await subjectNames(rows.map((r) => r.subjectId));
+  return rows.map((r) => ({
+    ...r,
+    subject: r.subjectId && names.has(r.subjectId) ? { id: r.subjectId, name: names.get(r.subjectId)! } : null,
+  }));
+}
 
 export const createHomework = async (
   req: AuthRequest,
@@ -29,92 +49,72 @@ export const createHomework = async (
   try {
     const data = createHomeworkSchema.parse(req.body);
     const schoolId = req.user!.schoolId;
-    const teacherId = req.user!.role === 'TEACHER' ? (await prisma.teacher.findFirst({
-      where: { userId: req.user!.id },
-    }))?.id : undefined;
-
+    const teacherId = await teacherIdOf(req);
     if (!teacherId) {
       throw new AppError('Teacher not found', 404);
     }
 
-    const classSubjectCount = await prisma.classSubject.count({
+    const classSubjects = await prisma.classSubject.findMany({
       where: { classId: data.classId, class: { schoolId } },
+      select: { subjectId: true, teacherId: true },
     });
-    if (classSubjectCount === 0) {
+    if (classSubjects.length === 0) {
       throw new AppError('This class has no subjects assigned. Assign subjects in Academic > Class setup (Subjects & teachers) first.', 400);
     }
-
-    if (data.subjectId) {
-      const classSubject = await prisma.classSubject.findFirst({
-        where: {
-          classId: data.classId,
-          subjectId: data.subjectId,
-          class: { schoolId },
-        },
-      });
-      if (!classSubject) {
-        throw new AppError('This subject is not assigned to the class. Assign it in Academic > Class setup first.', 400);
-      }
+    if (data.subjectId && !classSubjects.some((cs) => cs.subjectId === data.subjectId)) {
+      throw new AppError('This subject is not assigned to the class. Assign it in Academic > Class setup first.', 400);
     }
-
-    // Verify teacher has access to this class
-    const hasAccess = await prisma.classSubject.findFirst({
-      where: {
-        classId: data.classId,
-        teacherId,
-      },
-    });
-
-    if (!hasAccess) {
+    if (!classSubjects.some((cs) => cs.teacherId === teacherId)) {
       throw new AppError('Teacher does not have access to this class', 403);
     }
 
     const homework = await prisma.homework.create({
-      data: {
-        ...data,
-        schoolId,
-        teacherId: teacherId || req.body.teacherId,
-        attachments: data.attachments || [],
-      },
-      include: {
-        class: true,
-        teacher: true,
-        _count: {
-          select: {
-            submissions: true,
-          },
-        },
-      },
+      data: { ...data, schoolId, teacherId, attachments: data.attachments || [] },
+      include: homeworkInclude,
     });
 
-    // Fire-and-forget push to parents of students in this class
-    try {
-      const students = await prisma.student.findMany({
-        where: { classId: data.classId },
-        select: { id: true },
-      });
-      const studentIds = students.map((s) => s.id);
-      if (studentIds.length > 0) {
-        const parents = await prisma.parentStudent.findMany({
-          where: { studentId: { in: studentIds } },
-          include: { parent: { select: { userId: true } } },
-        });
-        const userIds = [...new Set(parents.map((p) => p.parent.userId).filter((id): id is string => id != null))];
-        if (userIds.length > 0) {
-          sendPushToUsers(userIds, {
-            title: 'New Homework',
-            body: `${data.title} – due ${homework.dueDate.toLocaleDateString()}`,
-            url: appUrl(APP_ROUTES.parentHomework),
-          });
-        }
-      }
-    } catch (_) {}
+    const students = await prisma.student.findMany({
+      where: { classId: data.classId, schoolId, isActive: true },
+      select: { id: true, classId: true, createdAt: true },
+    });
+    await ensureSubmissions(students, homework.id);
 
-    res.status(201).json(homework);
+    const parents = await prisma.parentStudent.findMany({
+      where: { studentId: { in: students.map((s) => s.id) } },
+      select: { parent: { select: { userId: true } } },
+    });
+    // Fire-and-forget: never throws, and the teacher needn't wait for it.
+    void sendPushToUsers(
+      parents.map((p) => p.parent.userId).filter((id): id is string => id !== null),
+      {
+        title: 'New Homework',
+        body: `${data.title} – due ${homework.dueDate.toLocaleDateString('en-IN', { timeZone: 'UTC', dateStyle: 'medium' })}`,
+        url: appUrl(APP_ROUTES.parentHomework),
+      }
+    );
+
+    res.status(201).json((await withSubjects([homework]))[0]);
   } catch (error) {
     next(error);
   }
 };
+
+/** Homework the caller may see: teachers their own, parents their children's classes, academic staff all. */
+async function homeworkScope(req: AuthRequest): Promise<Prisma.HomeworkWhereInput> {
+  const { role, schoolId } = req.user!;
+  switch (role) {
+    case 'SUPER_ADMIN':
+    case 'SCHOOL_ADMIN':
+    case 'SUB_ADMIN':
+      return { schoolId };
+    case 'TEACHER':
+      return { schoolId, teacherId: (await teacherIdOf(req)) ?? '' };
+    case 'PARENT':
+      return { schoolId, class: { students: { some: await studentScope(req) } } };
+    default:
+      return { id: { in: [] } };
+  }
+}
 
 export const getHomeworks = async (
   req: AuthRequest,
@@ -122,126 +122,36 @@ export const getHomeworks = async (
   next: NextFunction
 ) => {
   try {
-    const schoolId = req.user!.schoolId;
-    const { classId, teacherId, studentId, status } = req.query;
+    const classId = queryString(req.query.classId);
+    const teacherId = queryString(req.query.teacherId);
+    const studentId = queryString(req.query.studentId);
+    const status = queryEnum(req.query.status, HomeworkStatus);
+    const student = studentId ? await requireStudent(req, studentId) : null;
 
-    const where: any = { schoolId };
-
-    // Teachers can only see homework for their assigned classes
-    if (req.user!.role === 'TEACHER') {
-      const teacher = await prisma.teacher.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (teacher) {
-        const accessibleClassIds = await getTeacherAccessibleClasses(teacher.id);
-        where.classId = { in: accessibleClassIds };
-        where.teacherId = teacher.id; // Only their own homework
-      } else {
-        where.classId = { in: [] }; // No access
-      }
-    }
-    // Parents can only see homework for their children's classes
-    else if (req.user!.role === 'PARENT') {
-      const parent = await prisma.parent.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (parent) {
-        const accessibleStudentIds = await getParentAccessibleStudents(parent.id);
-        const students = await prisma.student.findMany({
-          where: { id: { in: accessibleStudentIds } },
-          select: { classId: true },
-          distinct: ['classId'],
-        });
-        const classIds = students.map((s) => s.classId).filter((id): id is string => !!id);
-        where.classId = { in: classIds };
-      } else {
-        where.classId = { in: [] }; // No access
-      }
-    }
-
-    if (classId) {
-      where.classId = classId as string;
-    }
-
-    if (teacherId) {
-      where.teacherId = teacherId as string;
-    }
-
-    if (status) {
-      where.status = status as string;
-    }
-
-    const MAX_HOMEWORK_LIST = 500;
     const homeworks = await prisma.homework.findMany({
-      where,
-      include: {
-        class: true,
-        teacher: true,
-        _count: {
-          select: {
-            submissions: true,
+      where: {
+        AND: [
+          await homeworkScope(req),
+          {
+            ...(classId && { classId }),
+            ...(teacherId && { teacherId }),
+            ...(status && { status }),
           },
-        },
+          student ? { classId: student.classId ?? '' } : {},
+        ],
+      },
+      include: {
+        ...homeworkInclude,
+        submissions: { where: { studentId: student?.id ?? '' } },
       },
       orderBy: { dueDate: 'desc' },
-      take: MAX_HOMEWORK_LIST,
+      take: 500,
     });
 
-    // If studentId is provided, include submission status
-    if (studentId) {
-      const homeworksWithSubmission = await Promise.all(
-        homeworks.map(async (hw) => {
-          const submission = await prisma.homeworkSubmission.findUnique({
-            where: {
-              homeworkId_studentId: {
-                homeworkId: hw.id,
-                studentId: studentId as string,
-              },
-            },
-          });
-
-          return {
-            ...hw,
-            submission,
-          };
-        })
-      );
-
-      return res.json(homeworksWithSubmission);
-    }
-
-    // For logged-in students, automatically attach their own submission
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id, schoolId },
-        select: { id: true },
-      });
-      if (me) {
-        const homeworksWithSubmission = await Promise.all(
-          homeworks.map(async (hw) => {
-            const submission = await prisma.homeworkSubmission.findUnique({
-              where: {
-                homeworkId_studentId: {
-                  homeworkId: hw.id,
-                  studentId: me.id,
-                },
-              },
-            });
-
-            return {
-              ...hw,
-              submission,
-            };
-          })
-        );
-
-        return res.json(homeworksWithSubmission);
-      }
-    }
-
-    res.json(homeworks);
+    const rows = await withSubjects(homeworks);
+    res.json(
+      rows.map(({ submissions, ...hw }) => (student ? { ...hw, submission: submissions[0] ?? null } : hw))
+    );
   } catch (error) {
     next(error);
   }
@@ -254,99 +164,32 @@ export const getHomeworkSubmissions = async (
 ) => {
   try {
     const { id } = req.params;
-    const schoolId = req.user!.schoolId;
+    const { schoolId, role, permissions } = req.user!;
 
+    // A teacher sees submissions to their own homework; a head of department, everyone's.
+    const ownOnly = role === 'TEACHER' && !permissions?.includes('hodViewSubmissions');
     const homework = await prisma.homework.findFirst({
-      where: { id, schoolId },
+      where: { id, schoolId, ...(ownOnly && { teacherId: (await teacherIdOf(req)) ?? '' }) },
     });
-
     if (!homework) {
       throw new AppError('Homework not found', 404);
     }
+
+    const students = await prisma.student.findMany({
+      where: { classId: homework.classId, schoolId, isActive: true },
+      select: { id: true, classId: true, createdAt: true },
+    });
+    await ensureSubmissions(students, id);
 
     const submissions = await prisma.homeworkSubmission.findMany({
       where: { homeworkId: id },
       include: {
-        student: true,
+        student: { select: { id: true, firstName: true, lastName: true, admissionNumber: true, photo: true } },
       },
-      orderBy: { submittedAt: 'desc' },
+      orderBy: [{ student: { firstName: 'asc' } }, { student: { lastName: 'asc' } }],
     });
 
     res.json(submissions);
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const submitHomework = async (
-  req: AuthRequest,
-  res: Response,
-  next: NextFunction
-) => {
-  try {
-    const { id } = req.params;
-    const data = submitHomeworkSchema.parse(req.body);
-
-    // Get student ID from user
-    const student = await prisma.student.findFirst({
-      where: { userId: req.user!.id },
-    });
-
-    if (!student) {
-      throw new AppError('Student not found', 404);
-    }
-
-    const homework = await prisma.homework.findFirst({
-      where: {
-        id,
-        ...(req.user!.role !== 'SUPER_ADMIN' ? { schoolId: req.user!.schoolId } : {}),
-      },
-    });
-
-    if (!homework) {
-      throw new AppError('Homework not found', 404);
-    }
-
-    // Check if already submitted
-    const existing = await prisma.homeworkSubmission.findUnique({
-      where: {
-        homeworkId_studentId: {
-          homeworkId: id,
-          studentId: student.id,
-        },
-      },
-    });
-
-    if (existing) {
-      const updated = await prisma.homeworkSubmission.update({
-        where: { id: existing.id },
-        data: {
-          ...data,
-          status: 'SUBMITTED',
-          submittedAt: new Date(),
-          attachments: data.attachments || [],
-        },
-      });
-
-      return res.json(updated);
-    }
-
-    const submission = await prisma.homeworkSubmission.create({
-      data: {
-        homeworkId: id,
-        studentId: student.id,
-        ...data,
-        status: 'SUBMITTED',
-        submittedAt: new Date(),
-        attachments: data.attachments || [],
-      },
-      include: {
-        homework: true,
-        student: true,
-      },
-    });
-
-    res.status(201).json(submission);
   } catch (error) {
     next(error);
   }
@@ -359,35 +202,30 @@ export const evaluateHomework = async (
 ) => {
   try {
     const { id } = req.params;
-    const { marks, remarks } = req.body;
+    const { marks, remarks, status } = evaluateSchema.parse(req.body);
 
-    // Scope through the parent homework's school, or a teacher can set marks on
-    // a student at another school entirely.
+    // Only the teacher who set the homework marks it.
     const submission = await prisma.homeworkSubmission.findFirst({
       where: {
         id,
-        ...(req.user!.role !== 'SUPER_ADMIN'
-          ? { homework: { schoolId: req.user!.schoolId } }
-          : {}),
+        homework: { schoolId: req.user!.schoolId, teacherId: (await teacherIdOf(req)) ?? '' },
       },
     });
-
     if (!submission) {
       throw new AppError('Submission not found', 404);
     }
 
+    const now = new Date();
     const updated = await prisma.homeworkSubmission.update({
       where: { id },
       data: {
         marks,
         remarks,
-        status: 'EVALUATED',
-        evaluatedAt: new Date(),
+        status,
+        submittedAt: status === 'PENDING' ? null : submission.submittedAt ?? now,
+        evaluatedAt: status === 'EVALUATED' ? now : null,
       },
-      include: {
-        homework: true,
-        student: true,
-      },
+      include: { homework: true, student: true },
     });
 
     res.json(updated);
@@ -395,4 +233,3 @@ export const evaluateHomework = async (
     next(error);
   }
 };
-

@@ -13,7 +13,7 @@ export const examRoutes = Router();
 examRoutes.use(authenticate);
 
 // Create exam: SCHOOL_ADMIN or SUB_ADMIN with manageAcademic
-examRoutes.post('/', authorizeByPermission('manageAcademic'), createExam);
+examRoutes.post('/', authorizeByPermission('manageAcademic', 'createExam'), createExam);
 examRoutes.get('/', getExams);
 // STEP 6: POST /exam/marks requires SCHOOL_ADMIN or TEACHER + enterMarks or hodEnterExamMarks
 examRoutes.post('/marks', authorizeRoles('SCHOOL_ADMIN', 'TEACHER'), authorizePermissions('enterMarks', 'hodEnterExamMarks'), createExamMark);

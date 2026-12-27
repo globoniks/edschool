@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import multer from 'multer';
 import { ZodError } from 'zod';
 import { Prisma } from '@prisma/client';
 
@@ -29,8 +30,16 @@ export const errorHandler = (
 ) => {
   const isDev = process.env.NODE_ENV !== 'production';
 
-  // Always log the real error server-side, whatever we choose to tell the client.
-  console.error(`Error: ${req.method} ${req.originalUrl}`, err);
+  // Log the real error, whatever we tell the client. Expected refusals (a wrong
+  // id, a missing permission) get one line so that genuine faults stand out.
+  if (err instanceof AppError && err.statusCode < 500) {
+    console.warn(`${err.statusCode} ${req.method} ${req.path}: ${err.message}`);
+  } else {
+    console.error(`Error: ${req.method} ${req.path}`, err);
+  }
+
+  // Too late to send a status, e.g. a file download that failed half-way.
+  if (res.headersSent) return next(err);
 
   // Request validation — a client mistake (400), not a server fault, and the
   // caller needs to know which field was wrong.
@@ -43,7 +52,11 @@ export const errorHandler = (
 
   if (err instanceof Prisma.PrismaClientKnownRequestError) {
     if (err.code === 'P2002') {
-      const target = (err.meta?.target as string[] | undefined)?.join(', ');
+      const target = (err.meta?.target as string[] | undefined)
+        // Most values are unique within a school; the school is not what the user has to change.
+        ?.filter((field) => field !== 'schoolId')
+        .map((field) => field.replace(/[A-Z]/g, (c) => ` ${c.toLowerCase()}`))
+        .join(', ');
       return res.status(409).json({
         error: target ? `That ${target} is already in use` : 'That value is already in use',
       });
@@ -54,6 +67,27 @@ export const errorHandler = (
     if (err.code === 'P2003') {
       return res.status(400).json({ error: 'Related record does not exist' });
     }
+  }
+
+  if (err instanceof Prisma.PrismaClientValidationError) {
+    // Something the schema rejects got past our own validation.
+    return res.status(400).json({ error: 'Invalid request' });
+  }
+
+  if (err instanceof multer.MulterError) {
+    const tooBig = err.code === 'LIMIT_FILE_SIZE';
+    return res
+      .status(tooBig ? 413 : 400)
+      .json({ error: tooBig ? 'File is too large (10 MB maximum)' : 'Upload failed: ' + err.message });
+  }
+
+  // express.json(): malformed or oversized bodies.
+  const bodyError = (err as { type?: string }).type;
+  if (bodyError === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Request body is not valid JSON' });
+  }
+  if (bodyError === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request is too large' });
   }
 
   const statusCode = err instanceof AppError ? err.statusCode : 500;

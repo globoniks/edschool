@@ -3,8 +3,73 @@ import bcrypt from 'bcryptjs';
 
 const prisma = new PrismaClient();
 
+/**
+ * What a live system needs to start: one school and its first super admin.
+ * The demo accounts below share a password printed in this repository, so they
+ * must never exist in production.
+ */
+async function seedProduction() {
+  const { SEED_ADMIN_EMAIL, SEED_ADMIN_PASSWORD, SEED_SCHOOL_NAME, SEED_SCHOOL_CODE } = process.env;
+  if (!SEED_ADMIN_EMAIL || !SEED_ADMIN_PASSWORD || !SEED_SCHOOL_NAME || !SEED_SCHOOL_CODE) {
+    throw new Error(
+      'NODE_ENV is production, so no demo accounts are created. To create the first super admin set ' +
+        'SEED_ADMIN_EMAIL, SEED_ADMIN_PASSWORD, SEED_SCHOOL_NAME and SEED_SCHOOL_CODE.'
+    );
+  }
+  if (SEED_ADMIN_PASSWORD.length < 12) {
+    throw new Error('SEED_ADMIN_PASSWORD must be at least 12 characters.');
+  }
+  const email = SEED_ADMIN_EMAIL.trim().toLowerCase();
+  if (await prisma.user.findUnique({ where: { email } })) {
+    console.log('Super admin already exists, nothing to do');
+    return;
+  }
+  const school = await prisma.school.upsert({
+    where: { code: SEED_SCHOOL_CODE },
+    update: {},
+    create: { code: SEED_SCHOOL_CODE, name: SEED_SCHOOL_NAME },
+  });
+  await prisma.user.create({
+    data: {
+      email,
+      password: await bcrypt.hash(SEED_ADMIN_PASSWORD, 10),
+      role: 'SUPER_ADMIN',
+      schoolId: school.id,
+      mustChangePassword: true,
+      profile: { create: { firstName: 'Super', lastName: 'Admin' } },
+    },
+  });
+  console.log('✅ School and super admin created. The password must be changed at first login.');
+}
+
+/** Standard tags every school can use. */
+async function seedTags() {
+  // Upsert predefined tags (STEP 7: permission arrays per spec)
+  /** A tag with no school is shared by all of them, so (school, slug) cannot identify it for an upsert. */
+  const upsertSharedTag = async (tag: { slug: string; name: string; type: 'SUB_ADMIN' | 'TEACHER'; permissions: string[] }) => {
+    const existing = await prisma.tag.findFirst({ where: { slug: tag.slug, schoolId: null } });
+    return existing
+      ? prisma.tag.update({ where: { id: existing.id }, data: { permissions: tag.permissions } })
+      : prisma.tag.create({ data: tag });
+  };
+
+  const tagAcademic = await upsertSharedTag({ slug: 'ACADEMIC', name: 'Academic', type: 'SUB_ADMIN', permissions: ['manageAcademic', 'createExam'] });
+  const tagFinance = await upsertSharedTag({ slug: 'FINANCE', name: 'Finance', type: 'SUB_ADMIN', permissions: ['manageFees', 'viewReports'] });
+  const tagHr = await upsertSharedTag({ slug: 'HR', name: 'HR', type: 'SUB_ADMIN', permissions: ['manageTeachers', 'manageStaff'] });
+  const tagTransport = await upsertSharedTag({ slug: 'TRANSPORT', name: 'Transport', type: 'SUB_ADMIN', permissions: ['manageTransport'] });
+  const tagHod = await upsertSharedTag({ slug: 'HOD', name: 'HOD', type: 'TEACHER', permissions: ['hodViewSubmissions', 'hodEnterExamMarks'] });
+  console.log('✅ Tags created');
+  return { tagAcademic, tagFinance, tagHr, tagTransport, tagHod };
+}
+
 async function main() {
   console.log('🌱 Seeding database...');
+
+  const { tagAcademic, tagFinance, tagHr, tagTransport, tagHod } = await seedTags();
+  if (process.env.NODE_ENV === 'production') {
+    await seedProduction();
+    return;
+  }
 
   // Create a test school
   const school = await prisma.school.upsert({
@@ -36,34 +101,6 @@ async function main() {
     },
   });
   console.log('✅ Demo School created:', demoSchool.name);
-
-  // Upsert predefined tags (STEP 7: permission arrays per spec)
-  const tagAcademic = await prisma.tag.upsert({
-    where: { slug: 'ACADEMIC' },
-    update: { permissions: ['manageAcademic', 'createExam'] },
-    create: { slug: 'ACADEMIC', name: 'Academic', type: 'SUB_ADMIN', permissions: ['manageAcademic', 'createExam'] },
-  });
-  const tagFinance = await prisma.tag.upsert({
-    where: { slug: 'FINANCE' },
-    update: { permissions: ['manageFees', 'viewReports'] },
-    create: { slug: 'FINANCE', name: 'Finance', type: 'SUB_ADMIN', permissions: ['manageFees', 'viewReports'] },
-  });
-  const tagHr = await prisma.tag.upsert({
-    where: { slug: 'HR' },
-    update: { permissions: ['manageTeachers', 'manageStaff'] },
-    create: { slug: 'HR', name: 'HR', type: 'SUB_ADMIN', permissions: ['manageTeachers', 'manageStaff'] },
-  });
-  const tagTransport = await prisma.tag.upsert({
-    where: { slug: 'TRANSPORT' },
-    update: { permissions: ['manageTransport'] },
-    create: { slug: 'TRANSPORT', name: 'Transport', type: 'SUB_ADMIN', permissions: ['manageTransport'] },
-  });
-  const tagHod = await prisma.tag.upsert({
-    where: { slug: 'HOD' },
-    update: { permissions: ['hodViewSubmissions', 'hodEnterExamMarks'] },
-    create: { slug: 'HOD', name: 'HOD', type: 'TEACHER', permissions: ['hodViewSubmissions', 'hodEnterExamMarks'] },
-  });
-  console.log('✅ Tags created');
 
   // Hash password for all users
   const hashedPassword = await bcrypt.hash('Guest@68', 10);
@@ -241,7 +278,7 @@ async function main() {
   });
 
   const teacher = await prisma.teacher.upsert({
-    where: { employeeId: 'EMP001' },
+    where: { schoolId_employeeId: { schoolId: school.id, employeeId: 'EMP001' } },
     update: {},
     create: {
       schoolId: school.id,
@@ -285,9 +322,10 @@ async function main() {
   });
 
   const parent = await prisma.parent.upsert({
-    where: { phone: '+1234567893' },
+    where: { schoolId_phone: { schoolId: school.id, phone: '+1234567893' } },
     update: {},
     create: {
+      schoolId: school.id,
       userId: parentUser.id,
       firstName: 'Jane',
       lastName: 'Parent',
@@ -426,7 +464,7 @@ async function main() {
 
   // Create Students (no student login – parents see all data via parent portal)
   const student1 = await prisma.student.upsert({
-    where: { admissionNumber: 'ADM001' },
+    where: { schoolId_admissionNumber: { schoolId: school.id, admissionNumber: 'ADM001' } },
     update: {},
     create: {
       schoolId: school.id,
@@ -444,7 +482,7 @@ async function main() {
   });
 
   const student2 = await prisma.student.upsert({
-    where: { admissionNumber: 'ADM002' },
+    where: { schoolId_admissionNumber: { schoolId: school.id, admissionNumber: 'ADM002' } },
     update: {},
     create: {
       schoolId: school.id,
@@ -496,7 +534,7 @@ async function main() {
 
   // Additional students (no login – parents see via parent portal)
   await prisma.student.upsert({
-    where: { admissionNumber: 'ADM003' },
+    where: { schoolId_admissionNumber: { schoolId: school.id, admissionNumber: 'ADM003' } },
     update: {},
     create: {
       schoolId: school.id,
@@ -511,7 +549,7 @@ async function main() {
     },
   });
   await prisma.student.upsert({
-    where: { admissionNumber: 'ADM004' },
+    where: { schoolId_admissionNumber: { schoolId: school.id, admissionNumber: 'ADM004' } },
     update: {},
     create: {
       schoolId: school.id,
@@ -615,7 +653,7 @@ async function main() {
     include: { profile: true },
   });
   const teacherTestProfile = await prisma.teacher.upsert({
-    where: { employeeId: 'DEMO-T001' },
+    where: { schoolId_employeeId: { schoolId: demoSchool.id, employeeId: 'DEMO-T001' } },
     update: {},
     create: {
       schoolId: demoSchool.id,
@@ -646,7 +684,7 @@ async function main() {
     include: { profile: true },
   });
   await prisma.teacher.upsert({
-    where: { employeeId: 'DEMO-HOD01' },
+    where: { schoolId_employeeId: { schoolId: demoSchool.id, employeeId: 'DEMO-HOD01' } },
     update: {},
     create: {
       schoolId: demoSchool.id,
@@ -688,7 +726,7 @@ async function main() {
     },
   });
   const demoStudent = await prisma.student.upsert({
-    where: { admissionNumber: 'DEMO-ADM001' },
+    where: { schoolId_admissionNumber: { schoolId: demoSchool.id, admissionNumber: 'DEMO-ADM001' } },
     update: {},
     create: {
       schoolId: demoSchool.id,
@@ -716,9 +754,10 @@ async function main() {
     include: { profile: true },
   });
   const parentTestProfile = await prisma.parent.upsert({
-    where: { phone: '+1000000007' },
+    where: { schoolId_phone: { schoolId: demoSchool.id, phone: '+1000000007' } },
     update: {},
     create: {
+      schoolId: demoSchool.id,
       userId: parentTest.id,
       firstName: 'Demo',
       lastName: 'Parent',
@@ -862,7 +901,7 @@ async function main() {
   });
 
   await prisma.driver.upsert({
-    where: { employeeId: 'DRV-001' },
+    where: { schoolId_employeeId: { schoolId: school.id, employeeId: 'DRV-001' } },
     update: {},
     create: {
       schoolId: school.id,
@@ -997,7 +1036,7 @@ async function main() {
     // Create role-specific records
     if (userData.role === 'TEACHER' && 'employeeId' in userData) {
       await prisma.teacher.upsert({
-        where: { employeeId: userData.employeeId },
+        where: { schoolId_employeeId: { schoolId: school.id, employeeId: userData.employeeId } },
         update: {},
         create: {
           schoolId: school.id,
@@ -1014,9 +1053,10 @@ async function main() {
       });
     } else if (userData.role === 'PARENT') {
       await prisma.parent.upsert({
-        where: { phone: userData.phone },
+        where: { schoolId_phone: { schoolId: school.id, phone: userData.phone } },
         update: {},
         create: {
+          schoolId: school.id,
           userId: user.id,
           firstName: userData.firstName,
           lastName: userData.lastName,
@@ -1066,6 +1106,7 @@ async function main() {
       discount: 0,
       scholarship: 0,
       finalAmount: 5000,
+      amountPaid: 5000,
       status: 'PAID',
       paymentDate: new Date(),
       dueDate: new Date('2024-12-05'),
@@ -1269,37 +1310,12 @@ async function main() {
   console.log('\n🎉 Seeding completed successfully!');
   console.log('\n📝 Test Credentials:');
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-  console.log('\n👑 ADMIN USERS:');
-  console.log('  Email: admin@school.com');
-  console.log('  Password: password123');
-  console.log('  Email: admin2@school.com');
-  console.log('  Password: admin123');
-  console.log('\n🚌 TRANSPORT MANAGER:');
-  console.log('  Email: transport@school.com');
-  console.log('  Password: password123');
-  console.log('\n🚐 DRIVER:');
-  console.log('  Email: driver@school.com');
-  console.log('  Password: password123');
-  console.log('\n👨‍🏫 TEACHER USERS:');
-  console.log('  Email: teacher@school.com');
-  console.log('  Password: password123');
-  console.log('  Email: teacher2@school.com');
-  console.log('  Password: teacher123');
-  console.log('  Email: teacher3@school.com');
-  console.log('  Password: teacher123');
-  console.log('\n👨‍👩‍👧 PARENT USERS:');
-  console.log('  Email: parent@school.com');
-  console.log('  Password: password123');
-  console.log('  Email: parent2@school.com');
-  console.log('  Password: parent123');
-  console.log('  Email: parent3@school.com');
-  console.log('  Password: parent123');
-  console.log('\n  (Students do not log in; parents see all student data in the portal.)');
-  console.log('\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-  console.log('💡 Quick Login Tips:');
-  console.log('  - All passwords follow pattern: [role]123 or password123');
-  console.log('  - Default password for original users: password123');
-  console.log('  - New users use: [role]123 (e.g., admin123, teacher123)');
+  console.log('\nDemo logins (development only):');
+  console.log('  Password Guest@68: superadmin, schooladmin, academic, finance, hr, transport, teacher, parent, driver @school.com');
+  console.log('  Password admin123: admin2@school.com');
+  console.log('  Password teacher123: teacher2, teacher3 @school.com');
+  console.log('  Password parent123: parent2, parent3 @school.com');
+  console.log('  (Students do not log in; parents see all student data in the portal.)');
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
 }
 

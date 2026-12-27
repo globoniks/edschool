@@ -6,7 +6,7 @@ import { useAuthStore } from '../store/authStore';
 import { usePermissions } from '../hooks/usePermissions';
 import { useToast } from '../components/ToastProvider';
 import LoadingSpinner from '../components/LoadingSpinner';
-import EmptyState from '../components/EmptyState';
+import { todayISO } from '../utils/dates';
 
 export default function Announcements() {
   const { user } = useAuthStore();
@@ -42,7 +42,7 @@ export default function Announcements() {
       showSuccess('Announcement created successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create announcement');
+      showError(error?.message || 'Failed to create announcement');
     },
   });
 
@@ -88,7 +88,7 @@ export default function Announcements() {
       </div>
 
       {isLoading ? (
-        <div className="text-center py-12">Loading...</div>
+        <div className="flex justify-center py-12"><LoadingSpinner size="lg" /></div>
       ) : announcements && announcements.length > 0 ? (
         <div className="space-y-4">
           {announcements.map((announcement: any) => (
@@ -107,14 +107,14 @@ export default function Announcements() {
                       <span className="badge bg-red-100 text-red-800">Important</span>
                     )}
                   </div>
-                  <p className="text-gray-600 mt-1">{announcement.content}</p>
+                  <p className="text-gray-600 mt-1 whitespace-pre-wrap">{announcement.content}</p>
                   <div className="flex items-center gap-2 mt-2">
                     <p className="text-sm text-gray-500">
                       {new Date(announcement.createdAt).toLocaleDateString()}
                     </p>
                     <span className="text-sm text-gray-500">•</span>
                     <span className="text-sm text-gray-500">
-                      {announcement.targetAudience.join(', ')}
+                      {announcement.targetAudience.map((a: string) => a[0] + a.slice(1).toLowerCase()).join(', ')}
                     </span>
                   </div>
                 </div>
@@ -172,7 +172,7 @@ export default function Announcements() {
                   Target Audience *
                 </label>
                 <div className="space-y-2">
-                  {['ALL', 'PARENTS', 'TEACHERS', 'STUDENTS'].map((audience) => (
+                  {['ALL', 'PARENTS', 'TEACHERS'].map((audience) => (
                     <label key={audience} className="flex items-center">
                       <input
                         type="checkbox"
@@ -180,7 +180,7 @@ export default function Announcements() {
                         onChange={() => toggleAudience(audience)}
                         className="mr-2"
                       />
-                      <span className="text-sm text-gray-700">{audience}</span>
+                      <span className="text-sm text-gray-700">{audience[0] + audience.slice(1).toLowerCase()}</span>
                     </label>
                   ))}
                 </div>
@@ -188,11 +188,12 @@ export default function Announcements() {
 
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Expiry Date (Optional)
+                  Last day to show (optional)
                 </label>
                 <input
                   type="date"
                   className="input"
+                  min={todayISO()}
                   value={formData.expiresAt}
                   onChange={(e) => setFormData({ ...formData, expiresAt: e.target.value })}
                 />

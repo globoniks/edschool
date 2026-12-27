@@ -98,15 +98,6 @@ export const getClassMoments = async (
           where.classId = classId;
         }
       }
-    } else if (req.user!.role === 'STUDENT') {
-      const student = await prisma.student.findFirst({
-        where: { userId: req.user!.id, schoolId },
-        select: { classId: true },
-      });
-      if (!student?.classId) {
-        return res.json([]);
-      }
-      where.classId = student.classId;
     } else if (req.user!.role === 'PARENT') {
       const parent = await prisma.parent.findFirst({
         where: { userId: req.user!.id },
@@ -128,6 +119,8 @@ export const getClassMoments = async (
       if (classId && typeof classId === 'string' && classIds.includes(classId)) {
         where.classId = classId;
       }
+    } else if (req.user!.role === 'DRIVER') {
+      return res.json([]);
     } else {
       // Admin etc: can filter by classId or see all
       if (classId && typeof classId === 'string') {

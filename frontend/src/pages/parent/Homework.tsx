@@ -7,6 +7,8 @@ import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
 import { useToast } from '../../components/ToastProvider';
 import { clsx } from 'clsx';
+import { assetUrl } from '../../lib/platform';
+import { formatDay, todayISO } from '../../utils/dates';
 
 interface HomeworkItem {
   id: string;
@@ -14,6 +16,7 @@ interface HomeworkItem {
   title: string;
   description?: string;
   subjectId?: string;
+  subject?: string | null;
   dueDate: string;
   createdAt: string;
   status: 'PENDING' | 'SUBMITTED' | 'EVALUATED' | 'OVERDUE';
@@ -64,21 +67,6 @@ export default function ParentHomework() {
       return api.get(`/parents/homework${params}`).then((res) => res.data).catch(() => []);
     },
     enabled: user?.role === 'PARENT',
-  });
-
-  const markAsDoneMutation = useMutation({
-    mutationFn: (homeworkId: string) => {
-      // For parents, we'll just mark it as viewed/acknowledged
-      // Actual submission should be done by student
-      return Promise.resolve({ success: true });
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['parent-homework'] });
-      showSuccess('Homework marked as done');
-    },
-    onError: () => {
-      showError('Failed to update homework status');
-    },
   });
 
   if (isLoading) {
@@ -152,8 +140,8 @@ export default function ParentHomework() {
               {/* Checklist */}
               <div className="space-y-3">
                 {dateHomework.map((hw) => {
-                  const isOverdue = !hw.submitted && new Date(hw.dueDate) < new Date();
-                  const isDueSoon = !hw.submitted && new Date(hw.dueDate) <= new Date(Date.now() + 24 * 60 * 60 * 1000);
+                  const isOverdue = !hw.submitted && hw.dueDate.slice(0, 10) < todayISO();
+                  const isDueSoon = !hw.submitted && hw.dueDate.slice(0, 10) <= todayISO(new Date(Date.now() + 86_400_000));
 
                   return (
                     <div
@@ -173,22 +161,17 @@ export default function ParentHomework() {
                       {/* Checklist Item */}
                       <div className="flex items-start gap-4">
                         {/* Checkbox */}
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (!hw.submitted) {
-                              markAsDoneMutation.mutate(hw.homeworkId);
-                            }
-                          }}
+                        <span
+                          aria-hidden
                           className={clsx(
                             'flex-shrink-0 w-6 h-6 rounded-full border-2 flex items-center justify-center transition-all mt-1',
                             hw.submitted
                               ? 'bg-green-500 border-green-500'
-                              : 'border-gray-300 hover:border-primary-500 hover:bg-primary-50'
+                              : 'border-gray-300'
                           )}
                         >
                           {hw.submitted && <CheckCircle className="w-4 h-4 text-white" />}
-                        </button>
+                        </span>
 
                         {/* Content */}
                         <div className="flex-1 min-w-0">
@@ -210,9 +193,9 @@ export default function ParentHomework() {
                                 {hw.student.class.section && ` ${hw.student.class.section}`}
                               </span>
                             )}
-                            {hw.subjectId && (
+                            {hw.subject && (
                               <span className="px-2 py-0.5 bg-gray-100 rounded text-xs">
-                                {hw.subjectId}
+                                {hw.subject}
                               </span>
                             )}
                           </div>
@@ -227,7 +210,7 @@ export default function ParentHomework() {
                             <div className="flex items-center gap-4 text-xs text-gray-500">
                               <div className="flex items-center gap-1">
                                 <Clock className="w-3 h-3" />
-                                <span>Due: {formatDate(hw.dueDate)}</span>
+                                <span>Due: {formatDay(hw.dueDate)}</span>
                               </div>
                               {hw.submitted && hw.submittedAt && (
                                 <div className="flex items-center gap-1 text-green-600">
@@ -291,14 +274,14 @@ export default function ParentHomework() {
                         {selectedHomework.student.class.section && ` ${selectedHomework.student.class.section}`}
                       </span>
                     )}
-                    {selectedHomework.subjectId && (
+                    {selectedHomework.subject && (
                       <span className="px-2 py-1 bg-gray-100 rounded">
-                        {selectedHomework.subjectId}
+                        {selectedHomework.subject}
                       </span>
                     )}
                     <span className="flex items-center gap-1">
                       <Clock className="w-4 h-4" />
-                      Due: {formatDateTime(selectedHomework.dueDate)}
+                      Due: {formatDay(selectedHomework.dueDate)}
                     </span>
                   </div>
                 </div>
@@ -320,11 +303,11 @@ export default function ParentHomework() {
                 ) : (
                   <span className={clsx(
                     'badge',
-                    new Date(selectedHomework.dueDate) < new Date()
+                    selectedHomework.dueDate.slice(0, 10) < todayISO()
                       ? 'bg-red-100 text-red-800'
                       : 'bg-yellow-100 text-yellow-800'
                   )}>
-                    {new Date(selectedHomework.dueDate) < new Date() ? 'Overdue' : 'Pending'}
+                    {selectedHomework.dueDate.slice(0, 10) < todayISO() ? 'Overdue' : 'Pending'}
                   </span>
                 )}
                 {selectedHomework.teacher.firstName && (
@@ -376,23 +359,8 @@ export default function ParentHomework() {
                     <span className="font-semibold text-yellow-900">Not Submitted</span>
                   </div>
                   <p className="text-sm text-yellow-700">
-                    This assignment has not been submitted yet.
+                    Not handed in yet. The teacher ticks it off once they receive it.
                   </p>
-                </div>
-              )}
-
-              {/* Upload Placeholder */}
-              {!selectedHomework.submitted && (
-                <div className="border-2 border-dashed border-gray-300 rounded-lg p-8 text-center">
-                  <Upload className="w-12 h-12 text-gray-400 mx-auto mb-3" />
-                  <p className="text-sm font-medium text-gray-700 mb-1">Student Upload Area</p>
-                  <p className="text-xs text-gray-500 mb-4">
-                    Students can upload their homework files here
-                  </p>
-                  <div className="flex items-center justify-center gap-2 text-xs text-gray-400">
-                    <FileText className="w-4 h-4" />
-                    <span>Upload functionality available in student portal</span>
-                  </div>
                 </div>
               )}
 
@@ -404,7 +372,7 @@ export default function ParentHomework() {
                     {selectedHomework.attachments.map((attachment, index) => (
                       <a
                         key={index}
-                        href={attachment}
+                        href={assetUrl(attachment)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="flex items-center gap-2 p-2 bg-gray-50 rounded-lg hover:bg-gray-100 transition-colors"
@@ -420,21 +388,6 @@ export default function ParentHomework() {
                 </div>
               )}
 
-              {/* Action Button */}
-              {!selectedHomework.submitted && (
-                <div className="pt-4 border-t border-gray-200">
-                  <button
-                    onClick={() => {
-                      markAsDoneMutation.mutate(selectedHomework.homeworkId);
-                      setSelectedHomework(null);
-                    }}
-                    className="w-full btn btn-primary flex items-center justify-center gap-2"
-                  >
-                    <CheckCircle className="w-5 h-5" />
-                    Mark as Done
-                  </button>
-                </div>
-              )}
             </div>
           </div>
         </div>
@@ -469,27 +422,12 @@ function groupHomeworkByDate(homework: HomeworkItem[]): Record<string, HomeworkI
   return grouped;
 }
 
-function formatDateHeader(dateString: string): string {
-  const date = new Date(dateString);
-  const today = new Date();
-  const tomorrow = new Date(today);
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  const yesterday = new Date(today);
-  yesterday.setDate(yesterday.getDate() - 1);
-
-  if (date.toDateString() === today.toDateString()) {
-    return 'Today';
-  } else if (date.toDateString() === tomorrow.toDateString()) {
-    return 'Tomorrow';
-  } else if (date.toDateString() === yesterday.toDateString()) {
-    return 'Yesterday';
-  } else {
-    return date.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
-  }
-}
-
-function formatDate(dateString: string): string {
-  return new Date(dateString).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+function formatDateHeader(day: string): string {
+  const offset = (n: number) => todayISO(new Date(Date.now() + n * 86_400_000));
+  if (day === offset(0)) return 'Today';
+  if (day === offset(1)) return 'Tomorrow';
+  if (day === offset(-1)) return 'Yesterday';
+  return formatDay(day, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
 }
 
 function formatDateTime(dateString: string): string {

@@ -15,8 +15,9 @@ server {
     }
     
     # EdSchool API - subdirectory
-    location /edschool/api {
-        rewrite ^/edschool/api/(.*) /api/$1 break;
+    # Also uploaded files and live bus tracking (websocket), which the same server handles
+    location ~ ^/edschool/(api|uploads|socket\.io)/ {
+        rewrite ^/edschool/(.*) /$1 break;
         proxy_pass http://localhost:3001;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
@@ -74,16 +75,28 @@ server {
     listen 80;
     server_name EduMapping.com www.EduMapping.com edumapping.com www.edumapping.com _;
 
-    # EdSchool frontend - subdirectory (allow HTTP access)
+    # Redirect domain requests to HTTPS (logins must not travel unencrypted)
+    if ($host ~ ^(edumapping\.com|www\.edumapping\.com|EduMapping\.com|www\.EduMapping\.com)$) {
+        set $redirect_to_https 1;
+    }
+    
+    # EdSchool frontend - subdirectory (plain HTTP only when opened by IP address)
     location /edschool {
+        if ($redirect_to_https) {
+            return 301 https://$host$request_uri;
+        }
         alias /var/www/edschool/frontend/dist;
         try_files $uri $uri/ /edschool/index.html;
         index index.html;
     }
     
-    # EdSchool API - subdirectory (allow HTTP access)
-    location /edschool/api {
-        rewrite ^/edschool/api/(.*) /api/$1 break;
+    # EdSchool API - subdirectory (plain HTTP only when opened by IP address)
+    # Also uploaded files and live bus tracking (websocket), which the same server handles
+    location ~ ^/edschool/(api|uploads|socket\.io)/ {
+        if ($redirect_to_https) {
+            return 301 https://$host$request_uri;
+        }
+        rewrite ^/edschool/(.*) /$1 break;
         proxy_pass http://localhost:3001;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
@@ -95,12 +108,7 @@ server {
         proxy_cache_bypass $http_upgrade;
     }
 
-    # Redirect domain requests to HTTPS (but /edschool works on HTTP)
-    if ($host ~ ^(edumapping\.com|www\.edumapping\.com|EduMapping\.com|www\.EduMapping\.com)$) {
-        set $redirect_to_https 1;
-    }
-    
-    # Redirect everything except /edschool to HTTPS
+    # Everything else
     location / {
         if ($redirect_to_https) {
             return 301 https://$host$request_uri;

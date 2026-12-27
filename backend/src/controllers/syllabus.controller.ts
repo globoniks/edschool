@@ -32,30 +32,48 @@ export const getSyllabusTracking = async (
       throw new AppError('No children found', 404);
     }
 
-    const student = parent.students[0].student;
-    const classId = student.classId;
+    // ?studentId picks a child; without it, the first.
+    const children = parent.students.map((ps) => ps.student);
+    const student = req.query.studentId
+      ? children.find((c) => c.id === req.query.studentId)
+      : children[0];
+    if (!student) {
+      throw new AppError('Student not found', 404);
+    }
+    const students = children.map((c) => ({
+      id: c.id,
+      name: `${c.firstName} ${c.lastName}`,
+    }));
+    const { classId } = student;
     if (!classId || !student.class) {
-      return res.json({ subjects: [] });
+      return res.json({ studentId: student.id, students, subjects: [] });
     }
 
-    const academicYear = student.class.academicYear;
     const curricula = await prisma.curriculum.findMany({
-      where: { classId, schoolId, academicYear },
+      where: { classId, schoolId, academicYear: student.class.academicYear },
       include: {
         subject: { select: { id: true, name: true } },
-        _count: { select: { chapters: true } },
+        chapters: {
+          orderBy: { order: 'asc' },
+          select: { id: true, title: true, completedAt: true },
+        },
       },
+      orderBy: { subject: { name: 'asc' } },
     });
 
-    const subjects = curricula.map((c) => ({
-      id: c.subjectId,
-      name: c.subject.name,
-      totalChapters: c._count.chapters,
-      completedChapters: 0,
-      completionPercentage: c._count.chapters === 0 ? 0 : 0,
-    }));
+    const subjects = curricula.map((c) => {
+      const completed = c.chapters.filter((ch) => ch.completedAt).length;
+      return {
+        id: c.subjectId,
+        name: c.subject.name,
+        totalChapters: c.chapters.length,
+        completedChapters: completed,
+        completionPercentage: c.chapters.length ? Math.round((completed / c.chapters.length) * 100) : 0,
+        chapters: c.chapters,
+      };
+    });
 
-    res.json({ subjects });
+    res.json({ studentId: student.id, students, subjects });
   } catch (error) {
     next(error);
   }

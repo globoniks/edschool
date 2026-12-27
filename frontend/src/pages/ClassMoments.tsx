@@ -3,6 +3,7 @@ import api from '../lib/api';
 import { Camera } from 'lucide-react';
 import LoadingSpinner from '../components/LoadingSpinner';
 import EmptyState from '../components/EmptyState';
+import { assetUrl } from '../lib/platform';
 
 export default function ClassMoments() {
   const { data: moments = [], isLoading } = useQuery({
@@ -34,13 +35,13 @@ export default function ClassMoments() {
               className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-sm hover:shadow-md transition-shadow"
             >
               <a
-                href={m.imageUrl.startsWith('http') ? m.imageUrl : m.imageUrl}
+                href={assetUrl(m.imageUrl)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="block aspect-square bg-gray-100"
               >
                 <img
-                  src={m.imageUrl.startsWith('http') ? m.imageUrl : m.imageUrl}
+                  src={assetUrl(m.imageUrl)}
                   alt={m.caption || 'Class photo'}
                   className="w-full h-full object-cover"
                 />
@@ -56,7 +57,7 @@ export default function ClassMoments() {
                 </p>
                 <p className="text-xs text-gray-400 mt-0.5">
                   {m.createdAt
-                    ? new Date(m.createdAt).toLocaleDateString(undefined, {
+                    ? new Date(m.createdAt).toLocaleString(undefined, {
                         dateStyle: 'medium',
                         timeStyle: 'short',
                       })

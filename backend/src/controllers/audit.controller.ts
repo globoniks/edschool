@@ -2,6 +2,7 @@ import { Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
+import { queryDateRange } from '../utils/validation.js';
 
 const listQuerySchema = z.object({
   action: z.string().optional(),
@@ -32,9 +33,7 @@ export const listAuditLogs = async (req: AuthRequest, res: Response, next: NextF
     const schoolId =
       actor.role === 'SUPER_ADMIN' ? requestedSchoolId ?? undefined : actor.schoolId;
 
-    const createdAt: { gte?: Date; lte?: Date } = {};
-    if (query.from) createdAt.gte = new Date(query.from);
-    if (query.to) createdAt.lte = new Date(query.to);
+    const createdAt = queryDateRange(query.from, query.to);
 
     const where = {
       ...(schoolId ? { schoolId } : {}),
@@ -42,7 +41,7 @@ export const listAuditLogs = async (req: AuthRequest, res: Response, next: NextF
       ...(query.entity ? { entity: query.entity } : {}),
       ...(query.entityId ? { entityId: query.entityId } : {}),
       ...(query.actorId ? { actorId: query.actorId } : {}),
-      ...(createdAt.gte || createdAt.lte ? { createdAt } : {}),
+      ...(createdAt ? { createdAt } : {}),
     };
 
     const [total, logs] = await Promise.all([

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- app_name comes from capacitor.config.ts through app/build.gradle. -->
+<resources>
+    <string name="capacitor_background_geolocation_notification_channel_name">Bus trip tracking</string>
+    <string name="capacitor_background_geolocation_notification_icon">drawable/ic_tracking</string>
+    <string name="capacitor_background_geolocation_notification_color">#000666</string>
+</resources>

@@ -1,18 +1,22 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { AppError } from '../middleware/errorHandler.js';
 import { recordAudit } from '../utils/auditLog.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { appUrl, APP_ROUTES } from '../utils/appUrl.js';
-import { getParentAccessibleStudents, canParentAccessStudent } from '../utils/permissions.js';
+import { PaymentStatus, type Prisma } from '@prisma/client';
+import { randomBytes } from 'crypto';
+import { assertInSchool, feeStudentScope } from '../utils/accessScope.js';
+import { queryDateRange, queryEnum, queryString, zDate, zText } from '../utils/validation.js';
 import { sendPushToUsers } from '../utils/pushNotification.js';
+import { money, statusFor } from '../utils/money.js';
 
 const createFeeStructureSchema = z.object({
-  name: z.string(),
+  name: z.string().trim().min(1),
   type: z.enum(['TUITION', 'TRANSPORT', 'HOSTEL', 'LIBRARY', 'LAB', 'SPORTS', 'OTHER']),
   amount: z.number().positive(),
-  classId: z.string().optional(),
+  classId: zText,
   billingCycle: z.enum(['MONTHLY', 'QUARTERLY', 'YEARLY', 'ONE_TIME']),
   dueDate: z.number().min(1).max(31),
 });
@@ -23,10 +27,22 @@ const createPaymentSchema = z.object({
   amount: z.number().positive(),
   discount: z.number().min(0).optional(),
   scholarship: z.number().min(0).optional(),
-  dueDate: z.string().transform((str) => new Date(str)),
-  paymentMethod: z.string().optional(),
-  transactionId: z.string().optional(),
-  remarks: z.string().optional(),
+  dueDate: zDate,
+  paymentMethod: zText,
+  transactionId: zText,
+  remarks: zText,
+});
+
+/** Money received against a charge, or a correction to its reference details. */
+const updatePaymentSchema = z.object({
+  /** Amount being received now; added to what was already paid. */
+  receive: z.number().positive().optional(),
+  /** Corrects the running total outright, e.g. 0 to undo a mistaken receipt. */
+  amountPaid: z.number().min(0).optional(),
+  paymentDate: zDate.optional(),
+  paymentMethod: zText,
+  transactionId: zText,
+  remarks: zText,
 });
 
 export const createFeeStructure = async (
@@ -37,6 +53,7 @@ export const createFeeStructure = async (
   try {
     const data = createFeeStructureSchema.parse(req.body);
     const schoolId = req.user!.schoolId;
+    await assertInSchool(schoolId, { classId: data.classId });
 
     const feeStructure = await prisma.feeStructure.create({
       data: {
@@ -58,13 +75,14 @@ export const getFeeStructures = async (
 ) => {
   try {
     const schoolId = req.user!.schoolId;
-    const { classId } = req.query;
+    const classId = queryString(req.query.classId);
 
-    const where: any = { schoolId, isActive: true };
-
-    if (classId) {
-      where.classId = classId as string;
-    }
+    // A structure with no class applies to every class.
+    const where: Prisma.FeeStructureWhereInput = {
+      schoolId,
+      isActive: true,
+      ...(classId && { OR: [{ classId }, { classId: null }] }),
+    };
 
     const feeStructures = await prisma.feeStructure.findMany({
       where,
@@ -91,20 +109,19 @@ export const createPayment = async (
   try {
     const data = createPaymentSchema.parse(req.body);
 
-    const feeStructure = await prisma.feeStructure.findUnique({
-      where: { id: data.feeStructureId },
+    await assertInSchool(req.user!.schoolId, {
+      studentId: data.studentId,
+      feeStructureId: data.feeStructureId,
     });
-
-    if (!feeStructure) {
-      throw new AppError('Fee structure not found', 404);
-    }
 
     const discount = data.discount || 0;
     const scholarship = data.scholarship || 0;
-    const finalAmount = data.amount - discount - scholarship;
+    const finalAmount = money(data.amount - discount - scholarship);
+    if (finalAmount < 0) {
+      throw new AppError('Discount and scholarship cannot exceed the amount', 400);
+    }
 
-    // Generate receipt number
-    const receiptNumber = `RCP-${Date.now()}-${Math.random().toString(36).substr(2, 9).toUpperCase()}`;
+    const receiptNumber = `RCP-${Date.now()}-${randomBytes(4).toString('hex').toUpperCase()}`;
 
     const payment = await prisma.feePayment.create({
       data: {
@@ -131,8 +148,8 @@ export const createPayment = async (
       const userIds = parents.map((p) => p.parent.userId).filter((id): id is string => id != null);
       if (userIds.length > 0) {
         sendPushToUsers(userIds, {
-          title: 'Fee Payment Recorded',
-          body: `Receipt ${payment.receiptNumber} – ${payment.feeStructure.name}.`,
+          title: 'New Fee',
+          body: `${payment.feeStructure.name}: ₹${payment.finalAmount} due ${payment.dueDate.toISOString().slice(0, 10)}.`,
           url: appUrl(APP_ROUTES.parentFees),
         });
       }
@@ -169,7 +186,7 @@ export const updatePayment = async (
 ) => {
   try {
     const { id } = req.params;
-    const { status, paymentDate, paymentMethod, transactionId } = req.body;
+    const data = updatePaymentSchema.parse(req.body);
 
     // FeePayment has no schoolId of its own — the tenant comes from the student.
     const payment = await prisma.feePayment.findFirst({
@@ -185,13 +202,39 @@ export const updatePayment = async (
       throw new AppError('Payment not found', 404);
     }
 
+    const amountPaid = money(
+      (data.amountPaid ?? payment.amountPaid) + (data.receive ?? 0)
+    );
+    const changesMoney = data.receive !== undefined || data.amountPaid !== undefined;
+    if (changesMoney && amountPaid > payment.finalAmount) {
+      throw new AppError(
+        `Only ₹${money(payment.finalAmount - payment.amountPaid)} is outstanding on this fee`,
+        400
+      );
+    }
+
+    if (changesMoney) {
+      // Guarded on the total just read, so two clerks recording a receipt at the
+      // same moment can't overwrite one another.
+      const { count } = await prisma.feePayment.updateMany({
+        where: { id, amountPaid: payment.amountPaid },
+        data: {
+          amountPaid,
+          status: statusFor(payment.finalAmount, amountPaid),
+          paymentDate: amountPaid > 0 ? data.paymentDate ?? new Date() : null,
+        },
+      });
+      if (count === 0) {
+        throw new AppError('This fee was just updated by someone else. Reload and try again.', 409);
+      }
+    }
+
     const updated = await prisma.feePayment.update({
       where: { id },
       data: {
-        status,
-        paymentDate: paymentDate ? new Date(paymentDate) : payment.paymentDate,
-        paymentMethod,
-        transactionId,
+        paymentMethod: data.paymentMethod,
+        transactionId: data.transactionId,
+        remarks: data.remarks,
       },
       include: {
         student: true,
@@ -204,8 +247,11 @@ export const updatePayment = async (
       entity: 'FeePayment',
       entityId: updated.id,
       summary:
-        `Receipt ${updated.receiptNumber}: status ${payment.status} -> ${updated.status}`,
+        `Receipt ${updated.receiptNumber}: paid ${payment.amountPaid} -> ${updated.amountPaid}` +
+        ` of ${updated.finalAmount} (${updated.status})`,
       metadata: {
+        previousAmountPaid: payment.amountPaid,
+        newAmountPaid: updated.amountPaid,
         previousStatus: payment.status,
         newStatus: updated.status,
         paymentMethod: updated.paymentMethod,
@@ -225,53 +271,31 @@ export const getPayments = async (
   next: NextFunction
 ) => {
   try {
-    const { studentId, status, startDate, endDate, page, limit } = req.query;
+    const { page, limit } = req.query;
+    const studentId = queryString(req.query.studentId);
+    const status = queryEnum(req.query.status, PaymentStatus);
+    const dueDate = queryDateRange(req.query.startDate, req.query.endDate);
+    const search = queryString(req.query.search);
 
-    const where: any = {};
-
-    // Students should only see their own payments
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (!me) {
-        throw new AppError('Student not found', 404);
-      }
-      where.studentId = me.id;
-    }
-    // Parents can only see their children's payments
-    else if (req.user!.role === 'PARENT') {
-      const parent = await prisma.parent.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (parent) {
-        const accessibleStudentIds = await getParentAccessibleStudents(parent.id);
-        where.studentId = { in: accessibleStudentIds };
-      } else {
-        where.studentId = { in: [] }; // No access
-      }
-    } else if (studentId) {
-      where.studentId = studentId as string;
-    }
-
-    // Admin/school roles: restrict to current school (students in this school only)
-    const schoolScopedRoles = ['SUPER_ADMIN', 'SCHOOL_ADMIN', 'SUB_ADMIN'];
-    if (schoolScopedRoles.includes(req.user!.role as string) && req.user!.schoolId) {
-      where.student = { schoolId: req.user!.schoolId };
-    }
-
-    if (status) {
-      where.status = status as string;
-    }
-
-    if (startDate && endDate) {
-      where.dueDate = {
-        gte: new Date(startDate as string),
-        lte: new Date(endDate as string),
-      };
-    }
+    const where: Prisma.FeePaymentWhereInput = {
+      student: {
+        AND: [
+          await feeStudentScope(req),
+          search
+            ? {
+                OR: [
+                  { firstName: { contains: search, mode: 'insensitive' } },
+                  { lastName: { contains: search, mode: 'insensitive' } },
+                  { admissionNumber: { contains: search, mode: 'insensitive' } },
+                ],
+              }
+            : {},
+        ],
+      },
+      ...(studentId && { studentId }),
+      ...(status && { status }),
+      ...(dueDate && { dueDate }),
+    };
 
     const MAX_PAYMENTS_LIST = 5000;
     const include = { student: true, feeStructure: true };
@@ -329,29 +353,12 @@ export const getFeeDues = async (
   try {
     const { studentId } = req.params;
 
-    // Students can only access their own fee dues
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (!me || me.id !== studentId) {
-        throw new AppError('Forbidden', 403);
-      }
-    }
-    // Parents can only access their children's fee dues
-    else if (req.user!.role === 'PARENT') {
-      const parent = await prisma.parent.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (!parent) {
-        throw new AppError('Parent not found', 404);
-      }
-      const hasAccess = await canParentAccessStudent(parent.id, studentId);
-      if (!hasAccess) {
-        throw new AppError('Forbidden', 403);
-      }
+    const student = await prisma.student.findFirst({
+      where: { AND: [await feeStudentScope(req), { id: studentId }] },
+      select: { id: true },
+    });
+    if (!student) {
+      throw new AppError('Student not found', 404);
     }
 
     const payments = await prisma.feePayment.findMany({
@@ -367,7 +374,9 @@ export const getFeeDues = async (
       orderBy: { dueDate: 'asc' },
     });
 
-    const totalDue = payments.reduce((sum, p) => sum + p.finalAmount, 0);
+    const totalDue = money(
+      payments.reduce((sum, p) => sum + Math.max(0, p.finalAmount - p.amountPaid), 0)
+    );
 
     res.json({
       payments,
@@ -414,10 +423,9 @@ export const getFeeStats = async (
     >`
       SELECT
         COALESCE(SUM(fp."finalAmount"), 0)::double precision AS "totalBilled",
-        COALESCE(SUM(CASE WHEN fp."status" = 'PAID'
-                          THEN fp."amount" ELSE 0 END), 0)::double precision AS "collected",
+        COALESCE(SUM(fp."amountPaid"), 0)::double precision AS "collected",
         COALESCE(SUM(CASE WHEN fp."status" IN ('PENDING', 'PARTIAL')
-                          THEN GREATEST(0, fp."finalAmount" - fp."amount")
+                          THEN GREATEST(0, fp."finalAmount" - fp."amountPaid")
                           ELSE 0 END), 0)::double precision AS "pending",
         COUNT(*)::int AS "paymentCount"
       FROM "FeePayment" fp

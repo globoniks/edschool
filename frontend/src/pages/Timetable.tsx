@@ -79,8 +79,8 @@ export default function Timetable() {
   });
 
   const { data: teachersData } = useQuery({
-    queryKey: ['teachers-list'],
-    queryFn: () => api.get('/teachers?limit=500').then((res) => res.data),
+    queryKey: ['teachers', 'all-active'],
+    queryFn: () => api.get('/teachers?limit=500&status=active').then((res) => res.data),
     enabled: slotModalOpen,
   });
 
@@ -93,7 +93,7 @@ export default function Timetable() {
       showSuccess('Timetable slot added');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to add slot');
+      showError(error?.message || 'Failed to add slot');
     },
   });
 
@@ -107,7 +107,7 @@ export default function Timetable() {
       showSuccess('Slot updated');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to update slot');
+      showError(error?.message || 'Failed to update slot');
     },
   });
 
@@ -119,7 +119,7 @@ export default function Timetable() {
       showSuccess('Slot removed');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to remove slot');
+      showError(error?.message || 'Failed to remove slot');
     },
   });
 
@@ -179,6 +179,11 @@ export default function Timetable() {
       timetableByDay[item.dayOfWeek].push(item);
     });
   }
+
+  // One row per lesson time actually in use, so no lesson can fall between rows.
+  const periods = [
+    ...new Set<string>((timetableData ?? []).map((t: any) => `${t.startTime}|${t.endTime}`)),
+  ].sort();
 
   return (
     <div>
@@ -242,7 +247,7 @@ export default function Timetable() {
 
       {isLoading ? (
         <div className="text-center py-12">Loading...</div>
-      ) : classId && timetableData ? (
+      ) : classId && timetableData?.length ? (
         <div className="card">
           <div className="overflow-x-auto -mx-4 sm:mx-0">
             <div className="inline-block min-w-full align-middle">
@@ -260,19 +265,17 @@ export default function Timetable() {
                   </tr>
                 </thead>
                 <tbody className="bg-white divide-y divide-gray-200">
-                  {Array.from({ length: 8 }, (_, i) => {
-                    const hour = 8 + i;
-                    const timeStr = `${hour.toString().padStart(2, '0')}:00`;
+                  {periods.map((period) => {
+                    const [startTime, endTime] = period.split('|');
                     return (
-                      <tr key={timeStr} className="hover:bg-gray-50">
+                      <tr key={period} className="hover:bg-gray-50">
                         <td className="sticky left-0 bg-white z-10 px-2 sm:px-4 py-3 whitespace-nowrap text-sm font-medium text-gray-700 border-r">
-                          {timeStr}
+                          {startTime}–{endTime}
                         </td>
                         {dayNumbers.map((dayNum) => {
                           const dayItems = timetableByDay[dayNum] || [];
                           const item = dayItems.find(
-                            (t: any) =>
-                              t.startTime <= timeStr && t.endTime > timeStr
+                            (t: any) => t.startTime === startTime && t.endTime === endTime
                           );
                           return (
                             <td key={dayNum} className="px-2 sm:px-4 py-3">

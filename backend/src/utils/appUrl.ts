@@ -23,6 +23,7 @@ export const APP_ROUTES = {
   announcements: '/app/announcements',
   messages: '/app/messages',
   parentAlerts: '/app/parent/alerts',
+  parentBus: '/app/parent/bus',
   parentFees: '/app/parent/fees',
   parentHomework: '/app/parent/homework',
 } as const;

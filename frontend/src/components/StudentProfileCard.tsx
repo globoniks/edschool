@@ -1,4 +1,5 @@
 import { User } from 'lucide-react';
+import { assetUrl } from '../lib/platform';
 
 interface StudentProfileCardProps {
   name: string;
@@ -26,7 +27,7 @@ export default function StudentProfileCard({
       <div className="flex items-center gap-4">
         {photo ? (
           <img
-            src={photo}
+            src={assetUrl(photo)}
             alt={name}
             className="w-16 h-16 md:w-20 md:h-20  -full object-cover border-2 border-primary-200"
           />

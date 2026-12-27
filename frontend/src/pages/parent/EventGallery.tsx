@@ -4,6 +4,7 @@ import { Image as ImageIcon, Calendar, Download } from 'lucide-react';
 import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
 import { useState } from 'react';
+import { assetUrl } from '../../lib/platform';
 
 export default function ParentEventGallery() {
   const [selectedEvent, setSelectedEvent] = useState<string | null>(null);
@@ -61,7 +62,7 @@ export default function ParentEventGallery() {
                   {eventPhotos.map((photo: any) => (
                     <div key={photo.id} className="relative aspect-square rounded-lg overflow-hidden group">
                       <img
-                        src={photo.url}
+                        src={assetUrl(photo.url)}
                         alt={photo.caption || 'Event photo'}
                         className="w-full h-full object-cover"
                       />

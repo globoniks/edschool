@@ -12,6 +12,10 @@ module.exports = {
   plugins: ['react-refresh'],
   ignorePatterns: [
     'dist',
+    'dist-native',
+    'android',
+    'ios',
+    'generate-app-icons.js',
     'dev-dist',
     'node_modules',
     '.eslintrc.cjs',

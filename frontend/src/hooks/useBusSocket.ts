@@ -1,32 +1,39 @@
 import { useEffect, useRef, useCallback, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
+import { SOCKET_ORIGIN, SOCKET_PATH } from '../lib/platform';
 import { useAuthStore } from '../store/authStore';
 import { useBusTrackingStore } from '../store/busTrackingStore';
-
-const SOCKET_URL = import.meta.env.VITE_API_URL
-  ? new URL(import.meta.env.VITE_API_URL).origin
-  : window.location.origin;
 
 export function useBusSocket() {
   const { token } = useAuthStore();
   const socketRef = useRef<Socket | null>(null);
+  /** What this page follows. The server forgets it when the connection drops, so it is asked for again on every connect. */
+  const followedRef = useRef(new Set<string>());
+  const schoolWideRef = useRef(false);
   const [connected, setConnected] = useState(false);
   const { updateLocation, setBusOffline, addNearStop } = useBusTrackingStore();
 
   useEffect(() => {
     if (!token) return;
 
-    const socket = io(SOCKET_URL, {
+    const socket = io(SOCKET_ORIGIN, {
+      path: SOCKET_PATH,
       auth: { token },
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionDelay: 2000,
-      reconnectionAttempts: 10,
+      // Keep trying: a bus route can be out of coverage for longer than any fixed
+      // number of attempts, and giving up would end sharing for the whole trip.
+      reconnectionAttempts: Infinity,
     });
 
     socketRef.current = socket;
 
-    socket.on('connect', () => setConnected(true));
+    socket.on('connect', () => {
+      setConnected(true);
+      followedRef.current.forEach((busId) => socket.emit('subscribe:bus', busId));
+      if (schoolWideRef.current) socket.emit('subscribe:school-buses');
+    });
     socket.on('disconnect', () => setConnected(false));
 
     socket.on('bus:location', (data: {
@@ -63,15 +70,18 @@ export function useBusSocket() {
   }, [token, updateLocation, setBusOffline, addNearStop]);
 
   const subscribeToBus = useCallback((busId: string) => {
-    socketRef.current?.emit('subscribe:bus', busId);
+    followedRef.current.add(busId);
+    if (socketRef.current?.connected) socketRef.current.emit('subscribe:bus', busId);
   }, []);
 
   const unsubscribeFromBus = useCallback((busId: string) => {
-    socketRef.current?.emit('unsubscribe:bus', busId);
+    followedRef.current.delete(busId);
+    if (socketRef.current?.connected) socketRef.current.emit('unsubscribe:bus', busId);
   }, []);
 
   const subscribeToSchoolBuses = useCallback(() => {
-    socketRef.current?.emit('subscribe:school-buses');
+    schoolWideRef.current = true;
+    if (socketRef.current?.connected) socketRef.current.emit('subscribe:school-buses');
   }, []);
 
   const sendLocationUpdate = useCallback(

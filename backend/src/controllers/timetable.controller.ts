@@ -1,20 +1,50 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { getParentAccessibleClasses } from '../utils/permissions.js';
+import { assertInSchool } from '../utils/accessScope.js';
+import { zText } from '../utils/validation.js';
+
+/** Zero-padded 24-hour time, so that comparing the strings compares the times. */
+const zTime = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM');
 
 const createTimetableSchema = z.object({
-  classId: z.string(),
-  subjectId: z.string(),
-  teacherId: z.string().optional(),
-  dayOfWeek: z.number().min(0).max(6),
-  startTime: z.string(),
-  endTime: z.string(),
-  room: z.string().optional(),
-  academicYear: z.string(),
+  classId: z.string().min(1),
+  subjectId: z.string().min(1),
+  teacherId: zText,
+  dayOfWeek: z.number().int().min(0).max(6),
+  startTime: zTime,
+  endTime: zTime,
+  room: zText,
+  academicYear: z.string().trim().min(1),
 });
+
+const slotInclude = {
+  class: true,
+  subject: true,
+  // Parents read timetables too: names only, not the teacher's whole record.
+  teacher: { select: { id: true, firstName: true, lastName: true } },
+};
+
+/** Checks a whole slot, whether new or an edit merged over the existing one. */
+async function checkSlot(
+  schoolId: string,
+  slot: { classId: string; subjectId: string; teacherId?: string | null; startTime: string; endTime: string }
+) {
+  if (slot.endTime <= slot.startTime) {
+    throw new AppError('End time must be after the start time', 400);
+  }
+  await assertInSchool(schoolId, { classId: slot.classId, teacherId: slot.teacherId });
+  const classSubject = await prisma.classSubject.findFirst({
+    where: { classId: slot.classId, subjectId: slot.subjectId, class: { schoolId } },
+  });
+  if (!classSubject) {
+    throw new AppError('This subject is not assigned to the class. Assign it first via Academic > Class setup (Subjects & teachers).', 400);
+  }
+}
 
 export const createTimetable = async (
   req: AuthRequest,
@@ -25,27 +55,14 @@ export const createTimetable = async (
     const data = createTimetableSchema.parse(req.body);
     const schoolId = req.user!.schoolId;
 
-    const classSubject = await prisma.classSubject.findFirst({
-      where: {
-        classId: data.classId,
-        subjectId: data.subjectId,
-        class: { schoolId },
-      },
-    });
-    if (!classSubject) {
-      throw new AppError('This subject is not assigned to the class. Assign it first via Academic > Class setup (Subjects & teachers).', 400);
-    }
+    await checkSlot(schoolId, data);
 
     const timetable = await prisma.timetable.create({
       data: {
         ...data,
         schoolId,
       },
-      include: {
-        class: true,
-        subject: true,
-        teacher: true,
-      },
+      include: slotInclude,
     });
 
     res.status(201).json(timetable);
@@ -63,7 +80,7 @@ export const getTimetables = async (
     const schoolId = req.user!.schoolId;
     const { classId, teacherId, dayOfWeek } = req.query;
 
-    const where: any = { schoolId };
+    const where: Prisma.TimetableWhereInput = { schoolId };
 
     // Parents can only see timetables for their children's classes
     if (req.user!.role === 'PARENT') {
@@ -104,11 +121,7 @@ export const getTimetables = async (
 
     const timetables = await prisma.timetable.findMany({
       where,
-      include: {
-        class: true,
-        subject: true,
-        teacher: true,
-      },
+      include: slotInclude,
       orderBy: [
         { dayOfWeek: 'asc' },
         { startTime: 'asc' },
@@ -130,14 +143,16 @@ export const updateTimetable = async (
     const { id } = req.params;
     const data = createTimetableSchema.partial().parse(req.body);
 
+    const existing = await prisma.timetable.findFirst({ where: { id, schoolId: req.user!.schoolId } });
+    if (!existing) {
+      throw new AppError('Timetable entry not found', 404);
+    }
+    await checkSlot(existing.schoolId, { ...existing, ...data });
+
     const timetable = await prisma.timetable.update({
       where: { id },
       data,
-      include: {
-        class: true,
-        subject: true,
-        teacher: true,
-      },
+      include: slotInclude,
     });
 
     res.json(timetable);
@@ -154,9 +169,12 @@ export const deleteTimetable = async (
   try {
     const { id } = req.params;
 
-    await prisma.timetable.delete({
-      where: { id },
+    const { count } = await prisma.timetable.deleteMany({
+      where: { id, schoolId: req.user!.schoolId },
     });
+    if (count === 0) {
+      throw new AppError('Timetable entry not found', 404);
+    }
 
     res.json({ message: 'Timetable deleted successfully' });
   } catch (error) {

@@ -15,6 +15,55 @@ export interface AuthRequest extends Request {
   };
 }
 
+/**
+ * Turns a token into the user it stands for, checked against the database so
+ * that a deactivated account or a changed password takes effect at once. Shared
+ * by the HTTP middleware and the socket handshake.
+ */
+export async function resolveUser(token: string): Promise<NonNullable<AuthRequest['user']>> {
+  const decoded = jwt.verify(token, process.env.JWT_SECRET!) as { id: string; iat?: number };
+
+  const user = await prisma.user.findUnique({
+    where: { id: decoded.id },
+    include: {
+      school: true,
+      userTags: { include: { tag: true } },
+    },
+  });
+
+  if (!user || !user.isActive || user.school?.isActive === false) {
+    throw new AppError('User not found or inactive', 401);
+  }
+
+  // A password change (self-service or an admin reset) retires every token
+  // issued before it, so a rotation actually ends existing sessions instead
+  // of leaving them valid for the remainder of the token's lifetime.
+  //
+  // `iat` only has second granularity, so a token minted in the *same* second
+  // as the change would survive a strict `<` comparison — a small but real
+  // hole. No legitimate token is ever issued in the same second as a password
+  // change (neither login nor register stamps passwordChangedAt), so tokens
+  // from that second are retired too.
+  if (user.passwordChangedAt && decoded.iat) {
+    const changedAtSeconds = Math.floor(user.passwordChangedAt.getTime() / 1000);
+    if (decoded.iat <= changedAtSeconds) {
+      throw new AppError('Session expired, please sign in again', 401);
+    }
+  }
+
+  const permissions = getUserPermissions(user);
+  const tags = (user.userTags ?? []).map((ut) => ut.tag.slug);
+
+  return {
+    id: user.id,
+    email: user.email,
+    role: user.role,
+    schoolId: user.schoolId,
+    tags,
+    permissions,
+  };
+}
+
 export const authenticate = async (
   req: AuthRequest,
   res: Response,
@@ -27,53 +76,8 @@ export const authenticate = async (
       throw new AppError('Authentication required', 401);
     }
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET!) as {
-      id: string;
-      email: string;
-      role: string;
-      schoolId: string;
-      iat?: number;
-    };
-
-    const user = await prisma.user.findUnique({
-      where: { id: decoded.id },
-      include: {
-        school: true,
-        userTags: { include: { tag: true } },
-      },
-    });
-
-    if (!user || !user.isActive) {
-      throw new AppError('User not found or inactive', 401);
-    }
-
-    // A password change (self-service or an admin reset) retires every token
-    // issued before it, so a rotation actually ends existing sessions instead
-    // of leaving them valid for the remainder of the token's lifetime.
-    //
-    // `iat` only has second granularity, so a token minted in the *same* second
-    // as the change would survive a strict `<` comparison — a small but real
-    // hole. No legitimate token is ever issued in the same second as a password
-    // change (neither login nor register stamps passwordChangedAt), so tokens
-    // from that second are retired too.
-    if (user.passwordChangedAt && decoded.iat) {
-      const changedAtSeconds = Math.floor(user.passwordChangedAt.getTime() / 1000);
-      if (decoded.iat <= changedAtSeconds) {
-        throw new AppError('Session expired, please sign in again', 401);
-      }
-    }
-
-    const permissions = getUserPermissions(user);
-    const tags = (user.userTags ?? []).map((ut) => ut.tag.slug);
-
-    req.user = {
-      id: user.id,
-      email: user.email,
-      role: user.role,
-      schoolId: user.schoolId,
-      tags,
-      permissions,
-    };
+    const user = await resolveUser(token);
+    req.user = user;
 
     // If user is a parent, check if they have children linked
     if (user.role === 'PARENT') {

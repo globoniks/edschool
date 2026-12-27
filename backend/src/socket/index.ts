@@ -1,6 +1,6 @@
 import { Server as HttpServer } from 'http';
 import { Server, Socket } from 'socket.io';
-import jwt from 'jsonwebtoken';
+import { resolveUser } from '../middleware/auth.middleware.js';
 import { setupBusTracking } from './busTracking.js';
 
 export interface SocketUser {
@@ -8,6 +8,7 @@ export interface SocketUser {
   email: string;
   role: string;
   schoolId: string;
+  permissions?: string[];
 }
 
 export interface AuthSocket extends Socket {
@@ -33,7 +34,7 @@ export function initSocketServer(httpServer: HttpServer): Server {
     pingTimeout: 20000,
   });
 
-  io.use((socket: AuthSocket, next) => {
+  io.use(async (socket: AuthSocket, next) => {
     const token =
       socket.handshake.auth?.token ||
       socket.handshake.headers?.authorization?.replace('Bearer ', '');
@@ -43,8 +44,9 @@ export function initSocketServer(httpServer: HttpServer): Server {
     }
 
     try {
-      const decoded = jwt.verify(token, process.env.JWT_SECRET!) as SocketUser;
-      socket.user = decoded;
+      // Checked against the database, as for HTTP: a signed token alone would keep
+      // working after the account is deactivated or the password changed.
+      socket.user = await resolveUser(token);
       next();
     } catch {
       next(new Error('Invalid token'));
@@ -52,15 +54,6 @@ export function initSocketServer(httpServer: HttpServer): Server {
   });
 
   setupBusTracking(io);
-
-  io.on('connection', (socket: AuthSocket) => {
-    const user = socket.user!;
-    socket.join(`school:${user.schoolId}`);
-
-    socket.on('disconnect', () => {
-      // cleanup handled in busTracking module
-    });
-  });
 
   console.log('Socket.io server initialized');
   return io;

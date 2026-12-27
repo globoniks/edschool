@@ -4,6 +4,7 @@ import { Download, FileText, Search, Folder } from 'lucide-react';
 import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
 import { useState } from 'react';
+import { assetUrl } from '../../lib/platform';
 
 export default function ParentDownloads() {
   const [searchQuery, setSearchQuery] = useState('');
@@ -95,7 +96,7 @@ export default function ParentDownloads() {
                   </div>
                 </div>
                 <a
-                  href={doc.url}
+                  href={assetUrl(doc.url)}
                   download
                   className="btn btn-primary flex items-center gap-2 text-sm"
                 >

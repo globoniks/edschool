@@ -4,8 +4,10 @@ import { Building2, ImagePlus, Trash2 } from 'lucide-react';
 import api from '../lib/api';
 import { useAuthStore } from '../store/authStore';
 import { useToast } from '../components/ToastProvider';
+import { FormField, Input } from '../components/FormField';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { LogoMark } from '../components/Logo';
+import { assetUrl } from '../lib/platform';
 
 interface School {
   id: string;
@@ -40,10 +42,11 @@ export default function SchoolSettings() {
   });
 
   const [name, setName] = useState<string | null>(null);
+  const [contact, setContact] = useState<{ address?: string; phone?: string; email?: string }>({});
   const effectiveName = name ?? school?.name ?? '';
 
   const updateMutation = useMutation({
-    mutationFn: (patch: Partial<Pick<School, 'name' | 'logo'>>) =>
+    mutationFn: (patch: Partial<Pick<School, 'name' | 'logo' | 'address' | 'phone' | 'email'>>) =>
       api.patch(`/schools/${schoolId}`, patch).then((res) => res.data),
     onSuccess: (updated: School) => {
       queryClient.invalidateQueries({ queryKey: ['school', schoolId] });
@@ -52,7 +55,7 @@ export default function SchoolSettings() {
       if (user?.school) {
         updateUser({ school: { ...user.school, name: updated.name, logo: updated.logo } });
       }
-      showSuccess('School branding updated');
+      showSuccess('School settings saved');
     },
     onError: (err: Error) => showError(err.message || 'Could not save changes'),
   });
@@ -137,13 +140,36 @@ export default function SchoolSettings() {
         </div>
       </section>
 
+      {/* Contact details */}
+      <form
+        className="bg-white rounded-2xl border border-slate-100 shadow-sm p-6"
+        onSubmit={(e) => {
+          e.preventDefault();
+          updateMutation.mutate(contact, { onSuccess: () => setContact({}) });
+        }}
+      >
+        <h2 className="text-sm font-semibold text-slate-600 mb-3">Contact details</h2>
+        <FormField label="Address">
+          <Input value={contact.address ?? school?.address ?? ''} onChange={(e) => setContact({ ...contact, address: e.target.value })} />
+        </FormField>
+        <FormField label="Phone">
+          <Input type="tel" value={contact.phone ?? school?.phone ?? ''} onChange={(e) => setContact({ ...contact, phone: e.target.value })} />
+        </FormField>
+        <FormField label="Email">
+          <Input type="email" value={contact.email ?? school?.email ?? ''} onChange={(e) => setContact({ ...contact, email: e.target.value })} />
+        </FormField>
+        <button type="submit" disabled={updateMutation.isPending || Object.keys(contact).length === 0} className="btn btn-primary">
+          Save contact details
+        </button>
+      </form>
+
       {/* Logo */}
       <section className="bg-white rounded-2xl border border-slate-100 shadow-sm p-6">
         <h2 className="text-sm font-semibold text-slate-600 mb-3">Logo</h2>
         <div className="flex items-center gap-5">
           <div className="w-16 h-16 rounded-2xl border border-slate-200 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
             {school?.logo ? (
-              <img src={school.logo} alt="School logo" className="w-full h-full object-contain" />
+              <img src={assetUrl(school.logo)} alt="School logo" className="w-full h-full object-contain" />
             ) : (
               <LogoMark className="w-12 h-12" />
             )}
@@ -172,7 +198,7 @@ export default function SchoolSettings() {
               )}
             </div>
             <p className="text-xs text-slate-400">
-              PNG or SVG with a transparent background works best. Square images fit the app
+              A PNG with a transparent background works best. Square images fit the app
               chrome; without a logo, the default mark is shown.
             </p>
           </div>
@@ -180,7 +206,7 @@ export default function SchoolSettings() {
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept="image/png,image/jpeg,image/webp,image/gif"
           className="hidden"
           onChange={(e) => {
             const file = e.target.files?.[0];

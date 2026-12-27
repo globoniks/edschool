@@ -1,16 +1,21 @@
 import webpush from 'web-push';
 import { prisma } from '../lib/prisma.js';
 
-const VAPID_PUBLIC = process.env.VAPID_PUBLIC_KEY;
-const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY;
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:support@edumapping.com';
+const VAPID_SUBJECT_DEFAULT = 'mailto:support@edumapping.com';
 
 let vapidInitialized = false;
 
 function ensureVapid() {
   if (!vapidInitialized) {
-    if (VAPID_PUBLIC && VAPID_PRIVATE) {
-      webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC, VAPID_PRIVATE);
+    const { VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT } = process.env;
+    if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
+      try {
+        webpush.setVapidDetails(VAPID_SUBJECT || VAPID_SUBJECT_DEFAULT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+      } catch (error) {
+        // Bad keys must not take down the request that triggered the push.
+        console.error('[push] VAPID keys are invalid, push is off:', (error as Error).message);
+        return false;
+      }
       vapidInitialized = true;
     }
   }

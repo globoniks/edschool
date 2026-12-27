@@ -8,6 +8,8 @@ import { useToast } from '../components/ToastProvider';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { FormField, Input, Select } from '../components/FormField';
 import EmptyState from '../components/EmptyState';
+import { saveFile } from '../utils/saveFile';
+import { formatDay } from '../utils/dates';
 
 export default function Exams() {
   const { user } = useAuthStore();
@@ -17,7 +19,7 @@ export default function Exams() {
   const [enterMarksOpen, setEnterMarksOpen] = useState(false);
   const [marksClassId, setMarksClassId] = useState('');
   const [marksSubjectId, setMarksSubjectId] = useState('');
-  const [marksRows, setMarksRows] = useState<Record<string, { maxMarks: number; marksObtained: number; grade: string }>>({});
+  const [marksRows, setMarksRows] = useState<Record<string, { maxMarks: string; marksObtained: string; grade: string }>>({});
   const queryClient = useQueryClient();
   const { showSuccess, showError } = useToast();
 
@@ -38,6 +40,12 @@ export default function Exams() {
     queryKey: ['classes'],
     queryFn: () => api.get('/academic/classes').then((res) => res.data),
   });
+
+  const className = (id: string | null) => {
+    if (!id) return 'All classes • ';
+    const found = classes?.find((c: any) => c.id === id);
+    return found ? `${found.name}${found.section ? ` ${found.section}` : ''} • ` : '';
+  };
 
   const { data: subjects } = useQuery({
     queryKey: ['subjects'],
@@ -77,7 +85,7 @@ export default function Exams() {
       showSuccess('Exam created successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create exam');
+      showError(error?.message || 'Failed to create exam');
     },
   });
 
@@ -92,9 +100,7 @@ export default function Exams() {
       rows: { studentId: string; maxMarks: number; marksObtained: number; grade?: string }[];
     }) => {
       await Promise.all(
-        rows
-          .filter((r) => r.maxMarks > 0 || r.marksObtained > 0)
-          .map((r) =>
+        rows.map((r) =>
             api.post('/exams/marks', {
               examId,
               studentId: r.studentId,
@@ -103,23 +109,22 @@ export default function Exams() {
               marksObtained: r.marksObtained,
               grade: r.grade || undefined,
             })
-          )
+        )
       );
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['exam-marks', selectedExam] });
       queryClient.invalidateQueries({ queryKey: ['exams'] });
-      setMarksRows({});
       showSuccess('Marks saved successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to save marks');
+      showError(error?.message || 'Failed to save marks');
     },
   });
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    createExamMutation.mutate(formData);
+    createExamMutation.mutate({ ...formData, classId: formData.classId || undefined });
   };
 
   return (
@@ -128,7 +133,7 @@ export default function Exams() {
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold text-gray-900">Exams & Marks</h1>
           <p className="text-sm sm:text-base text-gray-600 mt-2">
-            {canCreateExams() ? 'Manage exams and student marks' : 'View exam results for your children'}
+            {canCreateExams() ? 'Manage exams and student marks' : 'Exams, marks and results'}
           </p>
         </div>
         {canCreateExams() && (
@@ -143,7 +148,7 @@ export default function Exams() {
       </div>
 
       {isLoading ? (
-        <div className="text-center py-12">Loading...</div>
+        <div className="flex justify-center py-12"><LoadingSpinner size="lg" /></div>
       ) : (
         <div className="card">
           {exams && exams.length > 0 ? (
@@ -154,11 +159,11 @@ export default function Exams() {
                     <div>
                       <h3 className="font-semibold text-lg">{exam.name}</h3>
                       <p className="text-sm text-gray-600">
-                        {new Date(exam.startDate).toLocaleDateString()} -{' '}
-                        {new Date(exam.endDate).toLocaleDateString()}
+                        {formatDay(exam.startDate)} -{' '}
+                        {formatDay(exam.endDate)}
                       </p>
                       <p className="text-xs text-gray-500 mt-1">
-                        Passing Marks: {exam.passingMarks}% • Marks Entered: {exam._count?.marks || 0}
+                        {className(exam.classId)}Passing Marks: {exam.passingMarks}% • Marks Entered: {exam._count?.marks || 0}
                       </p>
                     </div>
                     <div className="flex gap-2">
@@ -168,16 +173,10 @@ export default function Exams() {
                             const response = await api.get(`/export/exams?examId=${exam.id}&format=csv`, {
                               responseType: 'blob',
                             });
-                            const url = window.URL.createObjectURL(new Blob([response.data]));
-                            const link = document.createElement('a');
-                            link.href = url;
-                            link.setAttribute('download', `exam_${exam.name.replace(/\s+/g, '_')}_${Date.now()}.csv`);
-                            document.body.appendChild(link);
-                            link.click();
-                            link.remove();
+                            await saveFile(new Blob([response.data]), `exam_${exam.name.replace(/\s+/g, '_')}_${Date.now()}.csv`);
                             showSuccess('Exam results exported successfully');
                           } catch (error: any) {
-                            showError(error.response?.data?.message || 'Failed to export exam results');
+                            showError(error?.message || 'Failed to export exam results');
                           }
                         }}
                         className="btn btn-secondary text-sm"
@@ -270,7 +269,7 @@ export default function Exams() {
                   max="100"
                   value={formData.passingMarks}
                   onChange={(e) =>
-                    setFormData({ ...formData, passingMarks: parseFloat(e.target.value) || 33 })
+                    setFormData({ ...formData, passingMarks: e.target.value === '' ? 0 : parseFloat(e.target.value) })
                   }
                 />
               </FormField>
@@ -364,14 +363,9 @@ export default function Exams() {
                       onChange={(e) => {
                         const sid = e.target.value;
                         setMarksSubjectId(sid);
-                        const students = (marksStudents as any)?.students ?? [];
-                        const existing = (examDetails as any[]) ?? [];
-                        const next: Record<string, { maxMarks: number; marksObtained: number; grade: string }> = {};
-                        students.forEach((s: any) => {
-                          const mark = existing.find((m: any) => m.studentId === s.id && m.subjectId === sid);
-                          next[s.id] = mark
-                            ? { maxMarks: mark.maxMarks, marksObtained: mark.marksObtained, grade: mark.grade || '' }
-                            : { maxMarks: 100, marksObtained: 0, grade: '' };
+                        const next: typeof marksRows = {};
+                        ((examDetails as any[]) ?? []).forEach((m: any) => {
+                          if (m.subjectId === sid) next[m.studentId] = { maxMarks: String(m.maxMarks), marksObtained: String(m.marksObtained), grade: m.grade || '' };
                         });
                         setMarksRows(next);
                       }}
@@ -402,12 +396,13 @@ export default function Exams() {
                                   <Input
                                     type="number"
                                     min={0}
+                                    step="any"
                                     className="w-full"
-                                    value={marksRows[s.id]?.maxMarks ?? 100}
+                                    value={marksRows[s.id]?.maxMarks ?? '100'}
                                     onChange={(e) =>
                                       setMarksRows((prev) => ({
                                         ...prev,
-                                        [s.id]: { ...(prev[s.id] ?? { maxMarks: 100, marksObtained: 0, grade: '' }), maxMarks: parseInt(e.target.value) || 0 },
+                                        [s.id]: { ...(prev[s.id] ?? { maxMarks: '100', marksObtained: '', grade: '' }), maxMarks: e.target.value },
                                       }))
                                     }
                                   />
@@ -416,12 +411,13 @@ export default function Exams() {
                                   <Input
                                     type="number"
                                     min={0}
+                                    step="any"
                                     className="w-full"
-                                    value={marksRows[s.id]?.marksObtained ?? 0}
+                                    value={marksRows[s.id]?.marksObtained ?? ''}
                                     onChange={(e) =>
                                       setMarksRows((prev) => ({
                                         ...prev,
-                                        [s.id]: { ...(prev[s.id] ?? { maxMarks: 100, marksObtained: 0, grade: '' }), marksObtained: parseInt(e.target.value) || 0 },
+                                        [s.id]: { ...(prev[s.id] ?? { maxMarks: '100', marksObtained: '', grade: '' }), marksObtained: e.target.value },
                                       }))
                                     }
                                   />
@@ -435,7 +431,7 @@ export default function Exams() {
                                     onChange={(e) =>
                                       setMarksRows((prev) => ({
                                         ...prev,
-                                        [s.id]: { ...(prev[s.id] ?? { maxMarks: 100, marksObtained: 0, grade: '' }), grade: e.target.value },
+                                        [s.id]: { ...(prev[s.id] ?? { maxMarks: '100', marksObtained: '', grade: '' }), grade: e.target.value },
                                       }))
                                     }
                                   />
@@ -449,17 +445,19 @@ export default function Exams() {
                         <button
                           type="button"
                           onClick={() => {
-                            const students = (marksStudents as any).students ?? [];
-                            saveMarksMutation.mutate({
-                              examId: selectedExam,
-                              subjectId: marksSubjectId,
-                              rows: students.map((s: any) => ({
+                            // Only pupils with a mark typed in; the rest stay without a result.
+                            const rows = (marksStudents as any).students
+                              .filter((s: any) => marksRows[s.id] && marksRows[s.id].marksObtained !== '')
+                              .map((s: any) => ({
                                 studentId: s.id,
-                                maxMarks: marksRows[s.id]?.maxMarks ?? 100,
-                                marksObtained: marksRows[s.id]?.marksObtained ?? 0,
-                                grade: marksRows[s.id]?.grade || undefined,
-                              })),
-                            });
+                                maxMarks: Number(marksRows[s.id].maxMarks),
+                                marksObtained: Number(marksRows[s.id].marksObtained),
+                                grade: marksRows[s.id].grade || undefined,
+                              }));
+                            const bad = rows.filter((r: any) => !(r.maxMarks > 0) || r.marksObtained > r.maxMarks);
+                            if (rows.length === 0) return showError('Enter at least one mark.');
+                            if (bad.length > 0) return showError(`${bad.length} mark(s) are higher than the maximum.`);
+                            saveMarksMutation.mutate({ examId: selectedExam, subjectId: marksSubjectId, rows });
                           }}
                           disabled={saveMarksMutation.isPending}
                           className="btn btn-primary flex items-center gap-2"

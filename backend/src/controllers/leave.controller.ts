@@ -1,28 +1,31 @@
 import { Response, NextFunction } from 'express';
 import { z } from 'zod';
+import { LeaveStatus, type Prisma } from '@prisma/client';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
+import { queryDateRange, queryEnum, zDay, zText } from '../utils/validation.js';
 
 const createLeaveSchema = z.object({
-  startDate: z.string().transform((s) => new Date(s)),
-  endDate: z.string().transform((s) => new Date(s)),
+  startDate: zDay,
+  endDate: zDay,
   type: z.enum(['SICK', 'CASUAL', 'EARNED', 'UNPAID', 'OTHER']),
-  reason: z.string().optional(),
+  reason: zText,
 });
 
 const updateLeaveStatusSchema = z.object({
   status: z.enum(['APPROVED', 'REJECTED']),
-  remarks: z.string().optional(),
+  remarks: zText,
 });
 
 /** GET /api/leave - list leave (teacher: own; admin/HR: all or by teacherId) */
 export const listLeave = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const schoolId = req.user!.schoolId;
-    const { teacherId, status, startDate, endDate } = req.query;
+    const { teacherId, startDate, endDate } = req.query;
+    const status = queryEnum(req.query.status, LeaveStatus);
 
-    const where: any = { schoolId };
+    const where: Prisma.LeaveWhereInput = { schoolId };
 
     if (req.user!.role === 'TEACHER') {
       const teacher = await prisma.teacher.findFirst({
@@ -40,12 +43,10 @@ export const listLeave = async (req: AuthRequest, res: Response, next: NextFunct
     }
 
     if (status) where.status = status;
-    if (startDate && endDate) {
-      where.OR = [
-        { startDate: { gte: new Date(startDate as string) }, endDate: { lte: new Date(endDate as string) } },
-        { startDate: { lte: new Date(endDate as string) }, endDate: { gte: new Date(startDate as string) } },
-      ];
-    }
+    // Any leave overlapping the range.
+    const range = queryDateRange(startDate, endDate);
+    if (range?.gte) where.endDate = { gte: range.gte };
+    if (range?.lte) where.startDate = { lte: range.lte };
 
     const list = await prisma.leave.findMany({
       where,
@@ -74,6 +75,18 @@ export const createLeave = async (req: AuthRequest, res: Response, next: NextFun
 
     if (data.endDate < data.startDate) {
       throw new AppError('End date must be on or after start date', 400);
+    }
+
+    const overlap = await prisma.leave.findFirst({
+      where: {
+        teacherId: teacher.id,
+        status: { not: 'REJECTED' },
+        startDate: { lte: data.endDate },
+        endDate: { gte: data.startDate },
+      },
+    });
+    if (overlap) {
+      throw new AppError('You already have leave on some of these dates', 400);
     }
 
     const leave = await prisma.leave.create({
@@ -106,6 +119,8 @@ export const updateLeaveStatus = async (req: AuthRequest, res: Response, next: N
       where: { id, schoolId },
     });
     if (!leave) throw new AppError('Leave not found', 404);
+    const own = await prisma.teacher.findFirst({ where: { id: leave.teacherId, userId: req.user!.id } });
+    if (own) throw new AppError('You cannot approve or reject your own leave', 403);
     if (leave.status !== 'PENDING') throw new AppError('Leave has already been processed', 400);
 
     const updated = await prisma.leave.update({

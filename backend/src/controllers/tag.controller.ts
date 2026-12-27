@@ -3,12 +3,13 @@ import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
+import { PERMISSION_KEYS } from '../utils/permissions.js';
 
 const createTagSchema = z.object({
   name: z.string().min(1),
   slug: z.string().min(1).regex(/^[A-Z0-9_]+$/i, 'Slug must be alphanumeric or underscores'),
   type: z.enum(['SUB_ADMIN', 'TEACHER']),
-  permissions: z.array(z.string()).min(0),
+  permissions: z.array(z.enum(PERMISSION_KEYS)),
 });
 
 const updateTagSchema = createTagSchema.partial();
@@ -32,14 +33,25 @@ export const listTags = async (req: AuthRequest, res: Response, next: NextFuncti
   }
 };
 
+/**
+ * Users are given tags by slug, so a school's own must not clash with a shared
+ * one. Two schools may use the same slug.
+ */
+async function assertSlugFree(slug: string, schoolId: string | null) {
+  const clash = await prisma.tag.findFirst({
+    where: { slug, ...(schoolId && { OR: [{ schoolId }, { schoolId: null }] }) },
+    select: { id: true },
+  });
+  if (clash) throw new AppError('A tag with this slug already exists', 400);
+}
+
 /** POST /api/tags - create tag (SCHOOL_ADMIN: scoped to their school) */
 export const createTag = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const data = createTagSchema.parse(req.body);
     const slug = data.slug.toUpperCase().replace(/\s+/g, '_');
     const schoolId = req.user!.role === 'SUPER_ADMIN' ? undefined : req.user!.schoolId;
-    const existing = await prisma.tag.findUnique({ where: { slug } });
-    if (existing) throw new AppError('A tag with this slug already exists', 400);
+    await assertSlugFree(slug, schoolId ?? null);
     const tag = await prisma.tag.create({
       data: {
         name: data.name,
@@ -69,15 +81,20 @@ export const updateTag = async (req: AuthRequest, res: Response, next: NextFunct
       },
     });
     if (!tag) throw new AppError('Tag not found', 404);
-    if (body.slug && body.slug !== tag.slug) {
-      const existing = await prisma.tag.findUnique({ where: { slug: body.slug } });
-      if (existing) throw new AppError('A tag with this slug already exists', 400);
+    // Global tags apply to every school, so one school's edit would change
+    // permissions for staff everywhere.
+    if (req.user!.role !== 'SUPER_ADMIN' && tag.schoolId === null) {
+      throw new AppError('This tag is shared by all schools. Create your own tag instead.', 403);
+    }
+    const slug = body.slug?.toUpperCase();
+    if (slug && slug !== tag.slug) {
+      await assertSlugFree(slug, tag.schoolId);
     }
     const updated = await prisma.tag.update({
       where: { id },
       data: {
         ...(body.name != null && { name: body.name }),
-        ...(body.slug != null && { slug: body.slug.toUpperCase().replace(/\s+/g, '_') }),
+        ...(slug && { slug }),
         ...(body.type != null && { type: body.type }),
         ...(body.permissions != null && { permissions: body.permissions }),
       },

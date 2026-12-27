@@ -1,6 +1,7 @@
 import { useState, useRef } from 'react';
 import { Upload, X, File, Loader2 } from 'lucide-react';
 import { clsx } from 'clsx';
+import { assetUrl } from '../lib/platform';
 
 interface FileUploadProps {
   accept?: string;
@@ -203,7 +204,7 @@ export default function FileUpload({
                   <div className="flex items-center gap-3">
                     <File className="w-5 h-5 text-gray-400" />
                     <a
-                      href={url}
+                      href={assetUrl(url)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-sm text-primary-600 hover:text-primary-700"

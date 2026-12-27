@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import path from 'path';
@@ -11,12 +11,25 @@ const BRAND_NAME = process.env.VITE_BRAND_NAME || 'Globoniks Schools';
 const BRAND_SHORT = process.env.VITE_BRAND_SHORT_NAME || 'G Schools';
 const BRAND_THEME = process.env.VITE_BRAND_THEME_COLOR || '#000666';
 
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  // `--mode native` builds the bundle that ships inside the Android/iOS apps.
+  const isNative = mode === 'native';
+  if (isNative && !/^https?:\/\//.test(loadEnv(mode, __dirname, 'VITE_').VITE_API_URL ?? '')) {
+    throw new Error(
+      'The apps need the full API address. Set VITE_API_URL in frontend/.env.native.local, ' +
+      'e.g. VITE_API_URL="https://your-domain/api" (see MOBILE_APPS.md).'
+    );
+  }
+
+  return {
   // Use root path for all environments since we run on a subdomain
   base: process.env.VITE_BASE_PATH || '/',
+  build: { outDir: isNative ? 'dist-native' : 'dist' },
   plugins: [
     react(),
-    VitePWA({
+    // The apps already hold every file on the phone; a service worker would only
+    // keep serving the old version after an app update.
+    !isNative && VitePWA({
       registerType: 'autoUpdate',
       strategies: 'injectManifest',
       srcDir: 'src',
@@ -104,4 +117,5 @@ export default defineConfig({
       },
     },
   },
+  };
 });

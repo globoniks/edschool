@@ -60,6 +60,11 @@ export function getUserPermissions(user: UserWithTags): string[] {
   if (user.role === 'DRIVER') {
     set.add('viewBusTracking');
   }
+  // The HR routes and menus all ask for manageHR, but the standard HR tag grants
+  // these two newer names, which left HR staff locked out of their own pages.
+  if (set.has('manageTeachers') || set.has('manageStaff')) {
+    set.add('manageHR');
+  }
   return Array.from(set);
 }
 

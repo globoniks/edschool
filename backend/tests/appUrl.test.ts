@@ -49,6 +49,7 @@ describe('APP_ROUTES point at routes the SPA actually defines', () => {
       '/app/announcements',
       '/app/messages',
       '/app/parent/alerts',
+      '/app/parent/bus',
       '/app/parent/fees',
       '/app/parent/homework',
     ]);

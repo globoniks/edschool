@@ -1,6 +1,7 @@
 import { useState, useMemo, ReactNode, useRef, useEffect } from 'react';
 import { ChevronUp, ChevronDown, Download, Search, Filter } from 'lucide-react';
 import { clsx } from 'clsx';
+import { saveFile } from '../utils/saveFile';
 
 export interface Column<T> {
   key: string;
@@ -167,14 +168,9 @@ export default function EnhancedDataTable<T>({
     ].join('\n');
 
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    link.setAttribute('href', url);
-    link.setAttribute('download', `${exportFileName}_${new Date().toISOString().split('T')[0]}.csv`);
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    saveFile(blob, `${exportFileName}_${new Date().toISOString().split('T')[0]}.csv`).catch((error) =>
+      console.error('Export failed', error),
+    );
   };
 
   const sortedData = useMemo(() => {

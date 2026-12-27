@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import api from '../lib/api';
 import { Plus, X, Download } from 'lucide-react';
@@ -6,6 +6,24 @@ import { useAuthStore } from '../store/authStore';
 import { usePermissions } from '../hooks/usePermissions';
 import { useToast } from '../components/ToastProvider';
 import LoadingSpinner from '../components/LoadingSpinner';
+import { saveFile } from '../utils/saveFile';
+import { Navigate } from 'react-router-dom';
+import { clsx } from 'clsx';
+import Modal from '../components/Modal';
+import Pagination from '../components/Pagination';
+import SearchBar from '../components/SearchBar';
+import { FormField, Input, Select } from '../components/FormField';
+import { formatDay, formatRupees, todayISO } from '../utils/dates';
+
+const STATUS: Record<string, { label: string; badge: string }> = {
+  PENDING: { label: 'Unpaid', badge: 'bg-yellow-100 text-yellow-800' },
+  PARTIAL: { label: 'Part paid', badge: 'bg-orange-100 text-orange-800' },
+  PAID: { label: 'Paid', badge: 'bg-green-100 text-green-800' },
+  FAILED: { label: 'Failed', badge: 'bg-red-100 text-red-800' },
+};
+const METHODS = ['Cash', 'UPI', 'Net Banking', 'Card', 'Cheque'];
+const EMPTY_RECEIPT = { receive: '', paymentDate: '', paymentMethod: 'Cash', transactionId: '' };
+
 
 export default function Fees() {
   const { user } = useAuthStore();
@@ -31,8 +49,6 @@ export default function Fees() {
     discount: '',
     scholarship: '',
     dueDate: '',
-    paymentMethod: 'Cash',
-    transactionId: '',
     remarks: '',
   });
   const [paymentStudentSearch, setPaymentStudentSearch] = useState('');
@@ -42,14 +58,49 @@ export default function Fees() {
     queryFn: () => api.get('/fees/structures').then((res) => res.data),
   });
 
-  // Only the five most recent are rendered below, so fetch five — this list
-  // was previously pulling up to 5000 rows to show a handful.
-  const { data: paymentsPage } = useQuery({
-    queryKey: ['payments', 'recent'],
-    queryFn: () => api.get('/fees/payments', { params: { limit: 5 } }).then((res) => res.data),
+  const isParent = user?.role === 'PARENT';
+  const [search, setSearch] = useState('');
+  const [status, setStatus] = useState('');
+  const [page, setPage] = useState(1);
+  const [receiptFor, setReceiptFor] = useState<any>(null);
+  const [receipt, setReceipt] = useState(EMPTY_RECEIPT);
+
+  const { data: chargesPage, isLoading: chargesLoading, error: chargesError } = useQuery({
+    queryKey: ['payments', search, status, page],
+    queryFn: () =>
+      api
+        .get('/fees/payments', { params: { page, limit: 20, search: search || undefined, status: status || undefined } })
+        .then((res) => res.data),
+    enabled: !isParent,
   });
-  const payments = paymentsPage?.payments;
-  const totalPayments = paymentsPage?.pagination?.total ?? 0;
+  const charges: any[] = chargesPage?.payments ?? [];
+
+  const refreshMoney = () => {
+    for (const key of ['payments', 'fee-stats', 'dashboard-overview']) {
+      queryClient.invalidateQueries({ queryKey: [key] });
+    }
+  };
+
+  const onSearch = useCallback((query: string) => {
+    setSearch(query);
+    setPage(1);
+  }, []);
+
+  const receiveMutation = useMutation({
+    mutationFn: () =>
+      api.patch(`/fees/payments/${receiptFor.id}`, {
+        receive: parseFloat(receipt.receive),
+        paymentDate: receipt.paymentDate,
+        paymentMethod: receipt.paymentMethod,
+        transactionId: receipt.transactionId,
+      }),
+    onSuccess: () => {
+      refreshMoney();
+      setReceiptFor(null);
+      showSuccess('Payment recorded');
+    },
+    onError: (error: any) => showError(error?.message || 'Failed to record the payment'),
+  });
 
   const { data: students } = useQuery({
     queryKey: ['students-for-payment', isPaymentModalOpen],
@@ -87,14 +138,14 @@ export default function Fees() {
       showSuccess('Fee structure created successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create fee structure');
+      showError(error?.message || 'Failed to create fee structure');
     },
   });
 
   const createPaymentMutation = useMutation({
     mutationFn: (data: any) => api.post('/fees/payments', data),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['payments'] });
+      refreshMoney();
       setIsPaymentModalOpen(false);
       setPaymentStudentSearch('');
       setPaymentData({
@@ -104,14 +155,12 @@ export default function Fees() {
         discount: '',
         scholarship: '',
         dueDate: '',
-        paymentMethod: 'Cash',
-        transactionId: '',
         remarks: '',
       });
-      showSuccess('Payment recorded successfully');
+      showSuccess('Charge added');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create payment');
+      showError(error?.message || 'Failed to add the charge');
     },
   });
 
@@ -131,9 +180,12 @@ export default function Fees() {
       amount: parseFloat(paymentData.amount),
       discount: parseFloat(paymentData.discount) || 0,
       scholarship: parseFloat(paymentData.scholarship) || 0,
-      dueDate: paymentData.dueDate || new Date().toISOString(),
+      dueDate: paymentData.dueDate,
     });
   };
+
+  // Parents have their own page, with dues and history per child.
+  if (isParent) return <Navigate to="/app/parent/fees" replace />;
 
   return (
     <div>
@@ -141,7 +193,7 @@ export default function Fees() {
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold text-gray-900">Fees Management</h1>
           <p className="text-sm sm:text-base text-gray-600 mt-2">
-            {canManageFees() ? 'Manage fee structures and payments' : 'View fee payments for your children'}
+            Fee structures, charges and payments received
           </p>
         </div>
         {canManageFees() && (
@@ -152,16 +204,10 @@ export default function Fees() {
                   const response = await api.get('/export/fees?format=csv', {
                     responseType: 'blob',
                   });
-                  const url = window.URL.createObjectURL(new Blob([response.data]));
-                  const link = document.createElement('a');
-                  link.href = url;
-                  link.setAttribute('download', `fee_payments_${Date.now()}.csv`);
-                  document.body.appendChild(link);
-                  link.click();
-                  link.remove();
+                  await saveFile(new Blob([response.data]), `fee_payments_${Date.now()}.csv`);
                   showSuccess('Fee payments exported successfully');
                 } catch (error: any) {
-                  showError(error.response?.data?.message || 'Failed to export fee payments');
+                  showError(error?.message || 'Failed to export fee payments');
                 }
               }}
               className="btn btn-secondary flex items-center justify-center w-full sm:w-auto"
@@ -181,60 +227,144 @@ export default function Fees() {
               className="btn btn-secondary flex items-center justify-center w-full sm:w-auto"
             >
               <Plus className="w-5 h-5 mr-2" />
-              Create Payment
+              Add Charge
             </button>
           </div>
         )}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="card">
-          <h2 className="text-xl font-semibold mb-4">Fee Structures</h2>
-          <div className="space-y-3">
-            {feeStructures?.map((fee: any) => (
-              <div key={fee.id} className="border border-gray-200 rounded-lg p-4">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="font-medium">{fee.name}</p>
-                    <p className="text-sm text-gray-600">{fee.type} • {fee.billingCycle}</p>
-                  </div>
-                  <p className="text-lg font-bold">₹{fee.amount}</p>
+      <div className="card mb-6">
+        <h2 className="text-xl font-semibold mb-4">Fee structures</h2>
+        {!feeStructures?.length ? (
+          <p className="text-sm text-gray-600">None yet. Add one before charging students.</p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {feeStructures.map((fee: any) => (
+              <div key={fee.id} className="border border-gray-200 rounded-lg p-4 flex items-center justify-between gap-3">
+                <div>
+                  <p className="font-medium">{fee.name}</p>
+                  <p className="text-sm text-gray-600 capitalize">
+                    {fee.type.toLowerCase()} · {fee.billingCycle.replace(/_/g, ' ').toLowerCase()}
+                  </p>
                 </div>
+                <p className="text-lg font-bold whitespace-nowrap">{formatRupees(fee.amount)}</p>
               </div>
             ))}
           </div>
+        )}
+      </div>
+
+      <div className="card">
+        <h2 className="text-xl font-semibold mb-4">Charges and payments</h2>
+        <div className="flex flex-col sm:flex-row gap-3 mb-4">
+          <SearchBar className="flex-1" placeholder="Search by student name or admission number" onSearch={onSearch} />
+          <select aria-label="Payment status" className="input sm:w-44" value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}>
+            <option value="">All statuses</option>
+            {['PENDING', 'PARTIAL', 'PAID'].map((s) => <option key={s} value={s}>{STATUS[s].label}</option>)}
+          </select>
         </div>
 
-        <div className="card">
-          <div className="flex items-baseline justify-between mb-4">
-            <h2 className="text-xl font-semibold">Recent Payments</h2>
-            {totalPayments > 0 && (
-              <span className="text-sm text-gray-500">
-                showing {payments?.length ?? 0} of {totalPayments}
-              </span>
-            )}
+        {chargesLoading ? (
+          <div className="flex justify-center py-12"><LoadingSpinner /></div>
+        ) : chargesError ? (
+          <p role="alert" className="text-red-700 py-8 text-center">{chargesError.message}</p>
+        ) : charges.length === 0 ? (
+          <p className="text-gray-500 py-8 text-center">{search || status ? 'Nothing matches.' : 'No charges yet.'}</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-gray-200 text-left text-gray-600">
+                  <th className="py-2 pr-4 font-medium">Student</th>
+                  <th className="py-2 pr-4 font-medium">Fee</th>
+                  <th className="py-2 pr-4 font-medium">Due date</th>
+                  <th className="py-2 pr-4 font-medium text-right">Charged</th>
+                  <th className="py-2 pr-4 font-medium text-right">Received</th>
+                  <th className="py-2 pr-4 font-medium text-right">Balance</th>
+                  <th className="py-2 pr-4 font-medium">Status</th>
+                  <th className="py-2"><span className="sr-only">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {charges.map((c) => {
+                  const balance = Math.max(0, Math.round((c.finalAmount - c.amountPaid) * 100) / 100);
+                  const overdue = balance > 0 && c.dueDate.slice(0, 10) < todayISO();
+                  return (
+                    <tr key={c.id}>
+                      <td className="py-3 pr-4">
+                        <span className="font-medium">{c.student?.firstName} {c.student?.lastName}</span>
+                        <span className="block text-xs text-gray-500">{c.student?.admissionNumber}</span>
+                      </td>
+                      <td className="py-3 pr-4">{c.feeStructure?.name}</td>
+                      <td className={clsx('py-3 pr-4 whitespace-nowrap', overdue && 'text-red-700 font-medium')}>
+                        {formatDay(c.dueDate)}{overdue && ' (overdue)'}
+                      </td>
+                      <td className="py-3 pr-4 text-right whitespace-nowrap">{formatRupees(c.finalAmount)}</td>
+                      <td className="py-3 pr-4 text-right whitespace-nowrap">{formatRupees(c.amountPaid)}</td>
+                      <td className="py-3 pr-4 text-right whitespace-nowrap font-medium">{formatRupees(balance)}</td>
+                      <td className="py-3 pr-4"><span className={`badge whitespace-nowrap ${STATUS[c.status]?.badge}`}>{STATUS[c.status]?.label ?? c.status}</span></td>
+                      <td className="py-3 text-right">
+                        {canManageFees() && balance > 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary text-sm whitespace-nowrap"
+                            onClick={() => {
+                              setReceiptFor({ ...c, balance });
+                              setReceipt({ ...EMPTY_RECEIPT, receive: String(balance), paymentDate: todayISO() });
+                            }}
+                          >
+                            Record payment
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
-          <div className="space-y-3">
-            {payments?.map((payment: any) => (
-              <div key={payment.id} className="border border-gray-200 rounded-lg p-4">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="font-medium">{payment.student?.firstName} {payment.student?.lastName}</p>
-                    <p className="text-sm text-gray-600">{payment.feeStructure?.name}</p>
-                  </div>
-                  <span className={`badge ${
-                    payment.status === 'PAID' ? 'bg-green-100 text-green-800' :
-                    payment.status === 'PENDING' ? 'bg-yellow-100 text-yellow-800' :
-                    'bg-red-100 text-red-800'
-                  }`}>
-                    {payment.status}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+        )}
+        {chargesPage?.pagination && (
+          <Pagination
+            currentPage={page}
+            totalPages={chargesPage.pagination.pages}
+            onPageChange={setPage}
+            totalItems={chargesPage.pagination.total}
+            itemsPerPage={chargesPage.pagination.limit}
+          />
+        )}
       </div>
+
+      {receiptFor && (
+        <Modal title="Record payment" onClose={() => setReceiptFor(null)}>
+          <p className="text-sm text-gray-600 mb-4">
+            {receiptFor.student?.firstName} {receiptFor.student?.lastName}, {receiptFor.feeStructure?.name}.
+            Outstanding: <strong>{formatRupees(receiptFor.balance)}</strong>
+          </p>
+          <form onSubmit={(e) => { e.preventDefault(); receiveMutation.mutate(); }}>
+            <FormField label="Amount received (₹)" required>
+              <Input type="number" required min="0.01" step="0.01" max={receiptFor.balance} value={receipt.receive} onChange={(e) => setReceipt({ ...receipt, receive: e.target.value })} />
+            </FormField>
+            <FormField label="Received on" required>
+              <Input type="date" required max={todayISO()} value={receipt.paymentDate} onChange={(e) => setReceipt({ ...receipt, paymentDate: e.target.value })} />
+            </FormField>
+            <FormField label="Method">
+              <Select value={receipt.paymentMethod} onChange={(e) => setReceipt({ ...receipt, paymentMethod: e.target.value })}>
+                {METHODS.map((m) => <option key={m}>{m}</option>)}
+              </Select>
+            </FormField>
+            <FormField label="Transaction or cheque number">
+              <Input value={receipt.transactionId} onChange={(e) => setReceipt({ ...receipt, transactionId: e.target.value })} />
+            </FormField>
+            <div className="flex justify-end gap-3">
+              <button type="button" onClick={() => setReceiptFor(null)} className="btn btn-secondary">Cancel</button>
+              <button type="submit" disabled={receiveMutation.isPending} className="btn btn-primary">
+                {receiveMutation.isPending ? 'Saving…' : 'Record payment'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
 
       {/* Create Fee Structure Modal */}
       {isFeeStructureModalOpen && (
@@ -380,7 +510,7 @@ export default function Fees() {
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-2 sm:p-4">
           <div className="bg-white rounded-lg shadow-xl w-full max-w-md max-h-[95vh] sm:max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between p-6 border-b border-gray-200">
-              <h2 className="text-xl font-semibold text-gray-900">Create Payment</h2>
+              <h2 className="text-xl font-semibold text-gray-900">Add charge</h2>
               <button
                 onClick={() => { setPaymentStudentSearch(''); setIsPaymentModalOpen(false); }}
                 className="text-gray-400 hover:text-gray-500"
@@ -391,7 +521,7 @@ export default function Fees() {
 
             <form onSubmit={handlePaymentSubmit} className="p-6 space-y-4">
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Student *</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1" htmlFor="charge-student">Student *</label>
                 <input
                   type="text"
                   className="input mb-2"
@@ -400,6 +530,7 @@ export default function Fees() {
                   onChange={(e) => setPaymentStudentSearch(e.target.value)}
                 />
                 <select
+                  id="charge-student"
                   required
                   className="input"
                   value={paymentData.studentId}
@@ -423,7 +554,11 @@ export default function Fees() {
                   className="input"
                   value={paymentData.feeStructureId}
                   onChange={(e) =>
-                    setPaymentData({ ...paymentData, feeStructureId: e.target.value })
+                    setPaymentData({
+                      ...paymentData,
+                      feeStructureId: e.target.value,
+                      amount: String(feeStructures?.find((fee: any) => fee.id === e.target.value)?.amount ?? paymentData.amount),
+                    })
                   }
                 >
                   <option value="">Select Fee Structure</option>
@@ -488,38 +623,6 @@ export default function Fees() {
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Payment Method
-                </label>
-                <select
-                  className="input"
-                  value={paymentData.paymentMethod}
-                  onChange={(e) =>
-                    setPaymentData({ ...paymentData, paymentMethod: e.target.value })
-                  }
-                >
-                  <option value="Cash">Cash</option>
-                  <option value="UPI">UPI</option>
-                  <option value="Net Banking">Net Banking</option>
-                  <option value="Cheque">Cheque</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Transaction ID
-                </label>
-                <input
-                  type="text"
-                  className="input"
-                  value={paymentData.transactionId}
-                  onChange={(e) =>
-                    setPaymentData({ ...paymentData, transactionId: e.target.value })
-                  }
-                />
-              </div>
-
-              <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Remarks</label>
                 <textarea
                   className="input"
@@ -542,7 +645,7 @@ export default function Fees() {
                   disabled={createPaymentMutation.isPending}
                   className="btn btn-primary"
                 >
-                  {createPaymentMutation.isPending ? 'Creating...' : 'Create Payment'}
+                  {createPaymentMutation.isPending ? 'Adding...' : 'Add charge'}
                 </button>
               </div>
             </form>

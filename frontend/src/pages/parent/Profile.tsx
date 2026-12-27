@@ -1,12 +1,14 @@
 import { useAuthStore } from '../../store/authStore';
+import { signOut } from '../../lib/session';
 import { useQuery } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
 import api from '../../lib/api';
 import { User, LogOut, Settings } from 'lucide-react';
 import LoadingSpinner from '../../components/LoadingSpinner';
 import StudentProfileCard from '../../components/StudentProfileCard';
 
 export default function ParentProfile() {
-  const { user, logout } = useAuthStore();
+  const { user } = useAuthStore();
 
   const { data: dashboardData, isLoading } = useQuery({
     queryKey: ['parent-dashboard'],
@@ -84,14 +86,11 @@ export default function ParentProfile() {
           Settings
         </h2>
         <div className="space-y-3">
-          <button className="w-full text-left px-4 py-3 rounded-lg hover:bg-gray-50 text-sm">
-            Notification Preferences
-          </button>
-          <button className="w-full text-left px-4 py-3 rounded-lg hover:bg-gray-50 text-sm">
-            Change Password
-          </button>
+          <Link to="/change-password" className="block w-full text-left px-4 py-3 rounded-lg hover:bg-gray-50 text-sm">
+            Change password
+          </Link>
           <button
-            onClick={logout}
+            onClick={() => void signOut()}
             className="w-full text-left px-4 py-3 rounded-lg hover:bg-red-50 text-sm text-red-600 flex items-center gap-2"
           >
             <LogOut className="w-4 h-4" />

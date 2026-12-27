@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useAuthStore } from '../../store/authStore';
 import api from '../../lib/api';
@@ -7,6 +7,9 @@ import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
 import { useToast } from '../../components/ToastProvider';
 import { clsx } from 'clsx';
+import { saveFile } from '../../utils/saveFile';
+import { isNativeApp } from '../../lib/platform';
+import { todayISO } from '../../utils/dates';
 
 interface AttendanceRecord {
   id: string;
@@ -21,39 +24,18 @@ interface AttendanceRecord {
   };
 }
 
-const CACHE_KEY = 'parent-attendance-cache';
-const CACHE_TIMESTAMP_KEY = 'parent-attendance-cache-timestamp';
-const CACHE_DURATION = 24 * 60 * 60 * 1000; // 24 hours
-
-function getCachedData() {
-  try {
-    const cached = localStorage.getItem(CACHE_KEY);
-    const timestamp = localStorage.getItem(CACHE_TIMESTAMP_KEY);
-    if (cached && timestamp) {
-      const age = Date.now() - parseInt(timestamp, 10);
-      if (age < CACHE_DURATION) {
-        return JSON.parse(cached);
-      }
-    }
-  } catch (error) {
-    console.error('Error reading cache:', error);
-  }
-  return null;
-}
-
-function setCachedData(data: any) {
-  try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(data));
-    localStorage.setItem(CACHE_TIMESTAMP_KEY, Date.now().toString());
-  } catch (error) {
-    console.error('Error writing cache:', error);
-  }
+// Earlier versions kept children's attendance here, where it outlived signing out.
+try {
+  localStorage.removeItem('parent-attendance-cache');
+  localStorage.removeItem('parent-attendance-cache-timestamp');
+} catch {
+  // Storage is unavailable, so there is nothing to remove.
 }
 
 function buildAttendanceCsv(records: AttendanceRecord[]): string {
   const headers = ['Date', 'Student', 'Admission Number', 'Status', 'Remarks'];
   const rows = records.map((r) => [
-    new Date(r.date).toLocaleDateString(),
+    r.date.slice(0, 10),
     r.student ? `${r.student.firstName} ${r.student.lastName}` : '',
     r.student?.admissionNumber ?? '',
     r.status,
@@ -79,61 +61,30 @@ export default function ParentAttendance() {
 
   const year = currentDate.getFullYear();
   const month = currentDate.getMonth();
-  const startDate = new Date(year, month, 1);
-  const endDate = new Date(year, month + 1, 0);
+  // One child at a time: a calendar day can only show one child's mark.
+  const children = dashboardData?.children || [];
+  const childId: string | undefined = selectedChildId ?? children[0]?.studentId;
 
-  // Fetch attendance data with caching
-  const { data: attendanceData, isLoading } = useQuery<AttendanceRecord[]>({
-    queryKey: ['parent-attendance', year, month, selectedChildId],
-    queryFn: async () => {
-      const cacheKey = `attendance-${year}-${month}-${selectedChildId || 'all'}`;
-      const cached = getCachedData();
-      
-      if (cached && cached[cacheKey]) {
-        // Return cached data immediately, then fetch fresh data
-        setTimeout(async () => {
-          try {
-            const params = new URLSearchParams({
-              startDate: startDate.toISOString().split('T')[0],
-              endDate: endDate.toISOString().split('T')[0],
-            });
-            if (selectedChildId) {
-              params.append('studentId', selectedChildId);
-            }
-            const freshData = await api.get(`/attendance?${params.toString()}`).then((res) => res.data);
-            const updatedCache = { ...(cached || {}), [cacheKey]: freshData };
-            setCachedData(updatedCache);
-          } catch (error) {
-            console.error('Error fetching fresh attendance data:', error);
-          }
-        }, 0);
-        return cached[cacheKey];
-      }
-
-      // Fetch fresh data
-      const params = new URLSearchParams({
-        startDate: startDate.toISOString().split('T')[0],
-        endDate: endDate.toISOString().split('T')[0],
-      });
-      if (selectedChildId) {
-        params.append('studentId', selectedChildId);
-      }
-      const data = await api.get(`/attendance?${params.toString()}`).then((res) => res.data);
-      
-      // Cache the data
-      const updatedCache = { ...(cached || {}), [cacheKey]: data };
-      setCachedData(updatedCache);
-      
-      return data;
-    },
-    enabled: user?.role === 'PARENT',
-    staleTime: 5 * 60 * 1000, // 5 minutes
+  const { data: attendanceData, isLoading, error } = useQuery<AttendanceRecord[]>({
+    queryKey: ['parent-attendance', year, month, childId],
+    queryFn: () =>
+      api
+        .get('/attendance', {
+          params: {
+            studentId: childId,
+            startDate: todayISO(new Date(year, month, 1)),
+            endDate: todayISO(new Date(year, month + 1, 0)),
+          },
+        })
+        .then((res) => res.data),
+    enabled: !!childId,
+    staleTime: 60 * 1000,
   });
 
   // Calculate statistics
   const attendanceMap = new Map<string, AttendanceRecord>();
   attendanceData?.forEach((att) => {
-    const dateKey = new Date(att.date).toISOString().split('T')[0];
+    const dateKey = att.date.slice(0, 10);
     attendanceMap.set(dateKey, att);
   });
 
@@ -142,9 +93,7 @@ export default function ParentAttendance() {
   const absentDays = attendanceData?.filter((a) => a.status === 'ABSENT').length || 0;
   const lateDays = attendanceData?.filter((a) => a.status === 'LATE').length || 0;
   const excusedDays = attendanceData?.filter((a) => a.status === 'EXCUSED').length || 0;
-  const percentage = totalDays > 0 ? Math.round((presentDays / totalDays) * 100) : 0;
-
-  const children = dashboardData?.children || [];
+  const percentage = totalDays > 0 ? Math.round(((presentDays + lateDays) / totalDays) * 100) : 0;
 
   // Calendar generation
   const firstDayOfMonth = new Date(year, month, 1);
@@ -166,7 +115,7 @@ export default function ParentAttendance() {
 
   const getStatusColor = (date: Date | null): string => {
     if (!date) return '';
-    const dateKey = date.toISOString().split('T')[0];
+    const dateKey = todayISO(date);
     const attendance = attendanceMap.get(dateKey);
     
     if (!attendance) {
@@ -191,7 +140,7 @@ export default function ParentAttendance() {
 
   const getStatusIcon = (date: Date | null) => {
     if (!date) return null;
-    const dateKey = date.toISOString().split('T')[0];
+    const dateKey = todayISO(date);
     const attendance = attendanceMap.get(dateKey);
     
     if (!attendance) return null;
@@ -211,22 +160,16 @@ export default function ParentAttendance() {
   };
 
   const navigateMonth = (direction: 'prev' | 'next') => {
-    setCurrentDate((prev) => {
-      const newDate = new Date(prev);
-      if (direction === 'prev') {
-        newDate.setMonth(prev.getMonth() - 1);
-      } else {
-        newDate.setMonth(prev.getMonth() + 1);
-      }
-      return newDate;
-    });
+    // From the 1st: stepping back from 31 March would otherwise land in March again.
+    setCurrentDate((prev) => new Date(prev.getFullYear(), prev.getMonth() + (direction === 'prev' ? -1 : 1), 1));
+    setSelectedDay(null);
   };
 
   const goToToday = () => {
     setCurrentDate(new Date());
   };
 
-  if (isLoading && !getCachedData()) {
+  if (isLoading) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
         <LoadingSpinner size="lg" />
@@ -235,7 +178,7 @@ export default function ParentAttendance() {
   }
 
   const selectedDayAttendance = selectedDay
-    ? attendanceMap.get(selectedDay.toISOString().split('T')[0])
+    ? attendanceMap.get(todayISO(selectedDay))
     : null;
 
   return (
@@ -248,29 +191,29 @@ export default function ParentAttendance() {
             <p className="text-sm text-gray-600 mt-1">Monthly attendance calendar</p>
           </div>
           <div className="flex gap-2">
+            {!isNativeApp && (
+              <button
+                onClick={() => window.print()}
+                className="btn btn-secondary flex items-center gap-2 text-sm"
+              >
+                <Printer className="w-4 h-4" />
+                Print
+              </button>
+            )}
             <button
-              onClick={() => window.print()}
-              className="btn btn-secondary flex items-center gap-2 text-sm"
-            >
-              <Printer className="w-4 h-4" />
-              Print
-            </button>
-            <button
-              onClick={() => {
+              onClick={async () => {
                 if (!attendanceData?.length) {
                   showError('No attendance data to export');
                   return;
                 }
                 const csv = buildAttendanceCsv(attendanceData);
                 const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-                const url = window.URL.createObjectURL(blob);
-                const link = document.createElement('a');
-                link.href = url;
-                link.setAttribute('download', `attendance_${year}_${month + 1}_${Date.now()}.csv`);
-                document.body.appendChild(link);
-                link.click();
-                link.remove();
-                window.URL.revokeObjectURL(url);
+                try {
+                  await saveFile(blob, `attendance_${year}_${month + 1}_${Date.now()}.csv`);
+                } catch {
+                  showError('Failed to export attendance');
+                  return;
+                }
                 showSuccess('Attendance exported to CSV');
               }}
               className="btn btn-secondary flex items-center gap-2 text-sm"
@@ -284,24 +227,13 @@ export default function ParentAttendance() {
         {/* Child Selector */}
         {children.length > 1 && (
           <div className="flex flex-wrap gap-2 mb-4">
-            <button
-              onClick={() => setSelectedChildId(null)}
-              className={clsx(
-                'px-3 py-1 rounded-lg text-sm font-medium transition-colors',
-                !selectedChildId
-                  ? 'bg-primary-600 text-white'
-                  : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
-              )}
-            >
-              All Children
-            </button>
             {children.map((child: any) => (
               <button
                 key={child.studentId}
                 onClick={() => setSelectedChildId(child.studentId)}
                 className={clsx(
                   'px-3 py-1 rounded-lg text-sm font-medium transition-colors',
-                  selectedChildId === child.studentId
+                  childId === child.studentId
                     ? 'bg-primary-600 text-white'
                     : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
                 )}
@@ -313,13 +245,15 @@ export default function ParentAttendance() {
         )}
       </div>
 
+      {error && <p role="alert" className="card mb-6 text-red-700">{error.message}</p>}
+
       {/* Percentage Summary */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
         <div className="card">
           <div className="text-center">
             <p className="text-sm text-gray-600 mb-1">Attendance</p>
             <p className="text-3xl font-bold text-primary-600">{percentage}%</p>
-            <p className="text-xs text-gray-500 mt-1">{presentDays} of {totalDays} days</p>
+            <p className="text-xs text-gray-500 mt-1">{presentDays + lateDays} of {totalDays} days</p>
           </div>
         </div>
         <div className="card">
@@ -353,6 +287,7 @@ export default function ParentAttendance() {
         {/* Calendar Header */}
         <div className="flex items-center justify-between mb-6">
           <button
+            aria-label="Previous month"
             onClick={() => navigateMonth('prev')}
             className="p-2 rounded-lg hover:bg-gray-100 transition-colors"
           >
@@ -370,6 +305,7 @@ export default function ParentAttendance() {
             </button>
           </div>
           <button
+            aria-label="Next month"
             onClick={() => navigateMonth('next')}
             className="p-2 rounded-lg hover:bg-gray-100 transition-colors"
           >

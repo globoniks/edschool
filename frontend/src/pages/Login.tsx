@@ -41,10 +41,9 @@ export default function Login() {
 
       // Request push subscription (fire-and-forget)
       if (isPushSupported() && Notification.permission !== 'denied') {
-        if (Notification.permission === 'default') {
-          await Notification.requestPermission();
-        }
-        subscribeToPush();
+        void Notification.requestPermission().then((permission) => {
+          if (permission === 'granted') return subscribeToPush();
+        });
       }
 
       // Redirect based on user role
@@ -68,7 +67,7 @@ export default function Login() {
     <div className="min-h-screen bg-slate-50 font-body flex flex-col">
 
       {/* ── Glass Nav ─────────────────────────────────────────── */}
-      <nav className="sticky top-0 z-50 w-full bg-white/80 backdrop-blur-xl shadow-sm shadow-blue-900/5">
+      <nav className="sticky top-0 z-50 w-full safe-area-inset-top bg-white/80 backdrop-blur-xl shadow-sm shadow-blue-900/5">
         <div className="flex items-center justify-between px-6 py-4 max-w-lg mx-auto">
           <Link to="/" className="flex items-center hover:opacity-80 transition-opacity">
             <Logo variant="compact" size="sm" />
@@ -117,6 +116,7 @@ export default function Login() {
                   if (formErrors.email) setFormErrors({ ...formErrors, email: undefined });
                 }}
                 required
+                aria-label="Email address"
                 placeholder="Email Address"
                 className={`w-full text-center pl-14 pr-14 py-4 bg-slate-100 border-none rounded-2xl focus:ring-2 focus:ring-blue-900/30 focus:bg-white transition-all font-semibold text-base text-blue-900 outline-none placeholder:text-slate-400 ${formErrors.email ? 'ring-2 ring-red-400' : ''}`}
               />
@@ -139,6 +139,7 @@ export default function Login() {
                   if (formErrors.password) setFormErrors({ ...formErrors, password: undefined });
                 }}
                 required
+                aria-label="Password"
                 placeholder="Enter Password"
                 className={`w-full text-center pl-14 pr-14 py-4 bg-slate-100 border-none rounded-2xl focus:ring-2 focus:ring-blue-900/30 focus:bg-white transition-all font-semibold text-base text-blue-900 outline-none placeholder:text-slate-400 ${formErrors.password ? 'ring-2 ring-red-400' : ''}`}
               />
@@ -202,8 +203,14 @@ export default function Login() {
             <LogoMark className="w-5 h-5" />
             G Schools
           </div>
-          <p className="text-[11px] text-slate-400 font-medium">
-            By continuing, you agree to our Terms of Service and Privacy Policy.
+          <p className="text-sm text-slate-600 font-medium">
+            <Link to="/privacy" className="underline">Privacy</Link>
+            {' · '}
+            <Link to="/terms" className="underline">Terms</Link>
+            {' · '}
+            <Link to="/delete-account" className="underline">Delete an account</Link>
+            {' · '}
+            <Link to="/contact" className="underline">Contact</Link>
           </p>
         </div>
       </footer>

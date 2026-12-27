@@ -1,6 +1,5 @@
 import api from '../lib/api';
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
+import { API_BASE_URL, isNativeApp } from '../lib/platform';
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -14,7 +13,9 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 }
 
 export function isPushSupported(): boolean {
-  return typeof window !== 'undefined' &&
+  // Web push needs a service worker, which the apps do not run.
+  return !isNativeApp &&
+    typeof window !== 'undefined' &&
     'PushManager' in window &&
     'serviceWorker' in navigator;
 }

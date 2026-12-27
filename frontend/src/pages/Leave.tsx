@@ -4,6 +4,7 @@ import api from '../lib/api';
 import { Plus, X, Check, Clock } from 'lucide-react';
 import { usePermissions } from '../hooks/usePermissions';
 import { useToast } from '../components/ToastProvider';
+import { formatDay } from '../utils/dates';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { FormField, Input, Select } from '../components/FormField';
 
@@ -31,7 +32,7 @@ export default function Leave() {
       showSuccess('Leave application submitted');
     },
     onError: (err: any) => {
-      showError(err.response?.data?.message || 'Failed to apply');
+      showError(err?.message || 'Failed to apply');
     },
   });
 
@@ -43,7 +44,7 @@ export default function Leave() {
       showSuccess('Leave updated');
     },
     onError: (err: any) => {
-      showError(err.response?.data?.message || 'Failed to update');
+      showError(err?.message || 'Failed to update');
     },
   });
 
@@ -99,6 +100,7 @@ export default function Leave() {
                 <Input
                   type="date"
                   required
+                  min={form.startDate}
                   value={form.endDate}
                   onChange={(e) => setForm({ ...form, endDate: e.target.value })}
                 />
@@ -152,7 +154,7 @@ export default function Leave() {
                     </p>
                   )}
                   <p className="text-sm text-gray-600">
-                    {new Date(item.startDate).toLocaleDateString()} – {new Date(item.endDate).toLocaleDateString()} · {item.type}
+                    {formatDay(item.startDate)} – {formatDay(item.endDate)} · {item.type}
                   </p>
                   {item.reason && <p className="text-sm text-gray-500 mt-1">{item.reason}</p>}
                 </div>

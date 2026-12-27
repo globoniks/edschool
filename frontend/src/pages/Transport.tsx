@@ -124,7 +124,7 @@ export default function Transport() {
 
   const { data: studentsData } = useQuery({
     queryKey: ['students', 'list'],
-    queryFn: () => api.get('/students?limit=500').then((r) => r.data),
+    queryFn: () => api.get('/students?limit=6000&status=active').then((r) => r.data),
   });
   const students = studentsData?.students ?? [];
 
@@ -134,34 +134,34 @@ export default function Transport() {
   const createBusMut = useMutation({
     mutationFn: (body: Record<string, unknown>) => api.post('/transport/buses', body),
     onSuccess: () => { inv('buses'); setBusModalOpen(false); showSuccess('Bus created'); },
-    onError: (e: any) => showError(e.response?.data?.message || 'Failed'),
+    onError: (e: any) => showError(e?.message || 'Failed'),
   });
   const updateBusMut = useMutation({
     mutationFn: ({ id, ...body }: Record<string, unknown>) => api.patch(`/transport/buses/${id}`, body),
     onSuccess: () => { inv('buses'); setBusEditId(null); setBusModalOpen(false); showSuccess('Bus updated'); },
-    onError: (e: any) => showError(e.response?.data?.message || 'Failed'),
+    onError: (e: any) => showError(e?.message || 'Failed'),
   });
   const deleteBusMut = useMutation({
     mutationFn: (id: string) => api.delete(`/transport/buses/${id}`),
     onSuccess: () => { inv('buses'); inv('routes'); setBusDeleteId(null); showSuccess('Bus deleted'); },
-    onError: (e: any) => showError(e.response?.data?.message || 'Failed'),
+    onError: (e: any) => showError(e?.message || 'Failed'),
   });
 
   /* ── Route mutations ── */
   const createRouteMut = useMutation({
     mutationFn: (body: Record<string, unknown>) => api.post('/transport/routes', body),
     onSuccess: () => { inv('routes'); setRouteModalOpen(false); showSuccess('Route created'); },
-    onError: (e: any) => showError(e.response?.data?.message || 'Failed'),
+    onError: (e: any) => showError(e?.message || 'Failed'),
   });
   const updateRouteMut = useMutation({
     mutationFn: ({ id, ...body }: Record<string, unknown>) => api.patch(`/transport/routes/${id}`, body),
     onSuccess: () => { inv('routes'); setRouteEditId(null); setRouteModalOpen(false); showSuccess('Route updated'); },
-    onError: (e: any) => showError(e.response?.data?.message || 'Failed'),
+    onError: (e: any) => showError(e?.message || 'Failed'),
   });
   const deleteRouteMut = useMutation({
     mutationFn: (id: string) => api.delete(`/transport/routes/${id}`),
     onSuccess: () => { inv('routes'); inv('assignments'); setRouteDeleteId(null); showSuccess('Route deleted'); },
-    onError: (e: any) => showError(e.response?.data?.message || 'Failed'),
+    onError: (e: any) => showError(e?.message || 'Failed'),
   });
 
   /* ── Assignment mutations ── */
@@ -169,12 +169,12 @@ export default function Transport() {
     mutationFn: (body: { studentId: string; transportMode: 'BUS' | 'PARENT_PICKUP'; routeId?: string }) =>
       api.post('/transport/assignments', body),
     onSuccess: () => { inv('assignments'); setAssignModalOpen(false); showSuccess('Assignment created'); },
-    onError: (e: any) => showError(e.response?.data?.message || 'Failed'),
+    onError: (e: any) => showError(e?.message || 'Failed'),
   });
   const deleteAssignMut = useMutation({
     mutationFn: (id: string) => api.delete(`/transport/assignments/${id}`),
     onSuccess: () => { inv('assignments'); setAssignDeleteId(null); showSuccess('Assignment removed'); },
-    onError: (e: any) => showError(e.response?.data?.message || 'Failed'),
+    onError: (e: any) => showError(e?.message || 'Failed'),
   });
 
   /* ── Helpers ── */
@@ -199,11 +199,20 @@ export default function Transport() {
   };
   const submitBus = () => {
     const sel = registeredDrivers.find((d) => d.userId === busForm.driverId);
+    const before = buses.find((b) => b.id === busEditId);
+    // Only a change of driver rewrites the driver: someone who may not see the
+    // driver list would otherwise replace the name with "Unassigned".
+    const driver = before && (before.driverId || '') === busForm.driverId
+      ? {}
+      : {
+          driverName: sel ? `${sel.firstName} ${sel.lastName}` : 'Unassigned',
+          driverPhone: sel?.phone || undefined,
+          driverId: busForm.driverId || null,
+        };
+    if (!busForm.busNumber.trim()) { showError('Enter the bus number'); return; }
     const payload: Record<string, unknown> = {
       busNumber: busForm.busNumber.trim(),
-      driverName: sel ? `${sel.firstName} ${sel.lastName}` : 'Unassigned',
-      driverPhone: sel?.phone || undefined,
-      driverId: busForm.driverId || null,
+      ...driver,
       capacity: busForm.capacity ? parseInt(busForm.capacity, 10) : undefined,
       isActive: busForm.isActive,
     };
@@ -244,12 +253,22 @@ export default function Transport() {
   const handleDragEnd = useCallback(() => setDragIdx(null), []);
 
   const submitRoute = () => {
-    const stops = routeStops
-      .filter((s) => s.name.trim())
+    if (!routeForm.routeNumber.trim() || !routeForm.pickupPoint.trim() || !routeForm.dropPoint.trim()) {
+      showError('Enter the route number, pickup point and drop point');
+      return;
+    }
+    const filled = routeStops.filter((s) => s.name.trim() || s.latitude.trim() || s.longitude.trim());
+    const inRange = (value: string, max: number) => value.trim() !== '' && Math.abs(Number(value)) <= max;
+    const bad = filled.find((s) => !s.name.trim() || !inRange(s.latitude, 90) || !inRange(s.longitude, 180));
+    if (bad) {
+      showError(`Stop "${bad.name.trim() || 'without a name'}" needs a name, a latitude and a longitude`);
+      return;
+    }
+    const stops = filled
       .map((s, i) => ({
         name: s.name.trim(),
-        latitude: parseFloat(s.latitude) || 0,
-        longitude: parseFloat(s.longitude) || 0,
+        latitude: Number(s.latitude),
+        longitude: Number(s.longitude),
         orderIndex: i,
       }));
     const payload: Record<string, unknown> = {
@@ -493,13 +512,16 @@ export default function Transport() {
             <Input value={busForm.busNumber} onChange={(e) => setBusForm((f) => ({ ...f, busNumber: e.target.value }))} placeholder="BUS-003" />
           </FormField>
           <FormField label="Assign Driver">
-            <Select value={busForm.driverId} onChange={(e) => setBusForm((f) => ({ ...f, driverId: e.target.value }))}>
+            <Select value={busForm.driverId} disabled={!perms.canManageDrivers()} onChange={(e) => setBusForm((f) => ({ ...f, driverId: e.target.value }))}>
               <option value="">— No driver —</option>
+              {busForm.driverId && !registeredDrivers.some((d) => d.isActive && d.userId === busForm.driverId) && (
+                <option value={busForm.driverId}>{buses.find((b) => b.id === busEditId)?.driverName || 'Current driver'}</option>
+              )}
               {registeredDrivers.filter((d) => d.isActive && d.userId).map((d) => (
                 <option key={d.id} value={d.userId!}>{d.firstName} {d.lastName} ({d.employeeId})</option>
               ))}
             </Select>
-            {registeredDrivers.length === 0 && <p className="text-xs text-amber-600 mt-1">No registered drivers. <Link to="/app/drivers" className="underline">Add drivers first</Link></p>}
+            {perms.canManageDrivers() && registeredDrivers.length === 0 && <p className="text-xs text-amber-600 mt-1">No registered drivers. <Link to="/app/drivers" className="underline">Add drivers first</Link></p>}
           </FormField>
           <FormField label="Capacity">
             <Input type="number" value={busForm.capacity} onChange={(e) => setBusForm((f) => ({ ...f, capacity: e.target.value }))} placeholder="40" />

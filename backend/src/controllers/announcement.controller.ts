@@ -1,25 +1,39 @@
-import { Request, Response, NextFunction } from 'express';
+import { schoolNow } from '../utils/schoolTime.js';
+import { Response, NextFunction } from 'express';
+import { AnnouncementTarget, type Prisma } from '@prisma/client';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
+import { queryEnum, zOptionalDate } from '../utils/validation.js';
 import { appUrl, APP_ROUTES } from '../utils/appUrl.js';
 import { sendPushToSchool, sendPushToSchoolRole } from '../utils/pushNotification.js';
 
 const createAnnouncementSchema = z.object({
-  title: z.string(),
-  content: z.string(),
-  targetAudience: z.array(z.enum(['ALL', 'PARENTS', 'TEACHERS', 'STUDENTS', 'SPECIFIC_CLASS'])),
+  title: z.string().trim().min(1),
+  content: z.string().trim().min(1),
+  targetAudience: z.array(z.nativeEnum(AnnouncementTarget)).min(1),
   attachments: z.array(z.string()).optional(),
   isImportant: z.boolean().optional(),
-  expiresAt: z
-    .union([z.string(), z.null(), z.undefined()])
-    .transform((val) => {
-      if (!val || val === '' || val === null) return null;
-      return new Date(val);
-    })
-    .optional(),
+  expiresAt: zOptionalDate,
 });
+
+/** Staff see every live announcement; everyone else only what is addressed to them. */
+function audienceScope(req: AuthRequest): Prisma.AnnouncementWhereInput {
+  const { role, schoolId } = req.user!;
+  const audience: Partial<Record<string, AnnouncementTarget[]>> = {
+    PARENT: ['ALL', 'PARENTS'],
+    TEACHER: ['ALL', 'TEACHERS'],
+    DRIVER: ['ALL'],
+  };
+  const mine = audience[role];
+  return {
+    schoolId,
+    // Shown up to and including the expiry day.
+    OR: [{ expiresAt: null }, { expiresAt: { gte: schoolNow().today } }],
+    ...(mine && { targetAudience: { hasSome: mine } }),
+  };
+}
 
 export const createAnnouncement = async (
   req: AuthRequest,
@@ -71,37 +85,10 @@ export const getAnnouncements = async (
   next: NextFunction
 ) => {
   try {
-    const schoolId = req.user!.schoolId;
-    const { targetAudience } = req.query;
-
-    const where: any = {
-      schoolId,
-      OR: [
-        { expiresAt: null },
-        { expiresAt: { gt: new Date() } },
-      ],
+    const targetAudience = queryEnum(req.query.targetAudience, AnnouncementTarget);
+    const where: Prisma.AnnouncementWhereInput = {
+      AND: [audienceScope(req), targetAudience ? { targetAudience: { has: targetAudience } } : {}],
     };
-
-    if (targetAudience) {
-      where.targetAudience = {
-        has: targetAudience as string,
-      };
-    }
-
-    // Filter by user role
-    if (req.user!.role === 'PARENT') {
-      where.targetAudience = {
-        hasSome: ['ALL', 'PARENTS'],
-      };
-    } else if (req.user!.role === 'TEACHER') {
-      where.targetAudience = {
-        hasSome: ['ALL', 'TEACHERS'],
-      };
-    } else if (req.user!.role === 'STUDENT') {
-      where.targetAudience = {
-        hasSome: ['ALL', 'STUDENTS'],
-      };
-    }
 
     const MAX_ANNOUNCEMENTS = 500;
     const announcements = await prisma.announcement.findMany({
@@ -125,10 +112,7 @@ export const getAnnouncement = async (
     const { id } = req.params;
 
     const announcement = await prisma.announcement.findFirst({
-      where: {
-        id,
-        ...(req.user!.role !== 'SUPER_ADMIN' ? { schoolId: req.user!.schoolId } : {}),
-      },
+      where: { ...audienceScope(req), id },
     });
 
     if (!announcement) {

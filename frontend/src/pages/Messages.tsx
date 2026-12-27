@@ -1,272 +1,223 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import api from '../lib/api';
-import { Plus, X } from 'lucide-react';
+import { MessageSquare, Plus, Reply } from 'lucide-react';
+import { clsx } from 'clsx';
 import { useToast } from '../components/ToastProvider';
+import { usePermissions } from '../hooks/usePermissions';
 import { FormField, Input, Select, Textarea } from '../components/FormField';
+import EmptyState from '../components/EmptyState';
 import LoadingSpinner from '../components/LoadingSpinner';
+import Modal from '../components/Modal';
+
+interface Person { id: string; name: string; role: string }
+interface Message {
+  id: string;
+  subject: string | null;
+  content: string;
+  isRead: boolean;
+  createdAt: string;
+  sender: Person | null;
+  receiver: Person | null;
+}
+
+const EMPTY_FORM = { receiverId: '', classId: '', subject: '', content: '' };
 
 export default function Messages() {
   const queryClient = useQueryClient();
   const { showSuccess, showError } = useToast();
+  const { role } = usePermissions();
+  // Families and drivers write to staff only, so "send to a class" is not offered to them.
+  const isStaff = role !== 'PARENT' && role !== 'DRIVER';
   const [composeOpen, setComposeOpen] = useState(false);
   const [sendToClassMode, setSendToClassMode] = useState(false);
-  const [composeForm, setComposeForm] = useState({
-    receiverId: '',
-    classId: '',
-    subject: '',
-    content: '',
-  });
-  const [filterType, setFilterType] = useState<'received' | 'sent'>('received');
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [box, setBox] = useState<'received' | 'sent'>('received');
+  const [openId, setOpenId] = useState<string | null>(null);
 
-  const { data: messages, isLoading } = useQuery({
-    queryKey: ['messages', filterType],
-    queryFn: () => api.get(`/messages?type=${filterType}`).then((res) => res.data),
+  const { data: messages, isLoading, error } = useQuery<Message[]>({
+    queryKey: ['messages', box],
+    queryFn: () => api.get(`/messages?type=${box}`).then((res) => res.data),
+    refetchInterval: 60_000,
+    staleTime: 15_000,
   });
 
-  const { data: recipients = [], isLoading: recipientsLoading } = useQuery({
+  const { data: recipients = [], isLoading: recipientsLoading } = useQuery<{ userId: string; label: string }[]>({
     queryKey: ['messages-recipients'],
     queryFn: () => api.get('/messages/recipients').then((res) => res.data),
     enabled: composeOpen,
   });
 
-  const { data: recipientClasses = [], isLoading: classesLoading } = useQuery({
+  const { data: recipientClasses = [], isLoading: classesLoading } = useQuery<{ id: string; name: string; section: string | null }[]>({
     queryKey: ['messages-recipient-classes'],
     queryFn: () => api.get('/messages/recipient-classes').then((res) => res.data),
     enabled: composeOpen && sendToClassMode,
   });
 
-  const recipientOptions = (recipients as { userId: string; label: string }[]).map((r) => ({
-    value: r.userId,
-    label: r.label,
-  }));
+  const closeCompose = () => {
+    setComposeOpen(false);
+    setSendToClassMode(false);
+    setForm(EMPTY_FORM);
+  };
 
-  const sendMessageMutation = useMutation({
-    mutationFn: (data: { receiverId: string; subject?: string; content: string }) =>
-      api.post('/messages', data),
-    onSuccess: () => {
+  const sendMutation = useMutation({
+    mutationFn: (): Promise<{ data: { message?: string } }> => {
+      const text = { subject: form.subject || undefined, content: form.content };
+      return sendToClassMode
+        ? api.post('/messages/send-to-class', { classId: form.classId, ...text })
+        : api.post('/messages', { receiverId: form.receiverId, ...text });
+    },
+    onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['messages'] });
-      setComposeOpen(false);
-      setComposeForm({ receiverId: '', classId: '', subject: '', content: '' });
-      setSendToClassMode(false);
-      showSuccess('Message sent');
+      showSuccess((sendToClassMode && res.data.message) || 'Message sent');
+      closeCompose();
     },
-    onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to send message');
-    },
+    onError: (err: any) => showError(err?.message || 'Failed to send message'),
   });
 
-  const sendToClassMutation = useMutation({
-    mutationFn: (data: { classId: string; subject?: string; content: string }) =>
-      api.post('/messages/send-to-class', data),
-    onSuccess: (res: any) => {
-      queryClient.invalidateQueries({ queryKey: ['messages'] });
-      setComposeOpen(false);
-      setComposeForm({ receiverId: '', classId: '', subject: '', content: '' });
-      setSendToClassMode(false);
-      const data = res?.data ?? {};
-      showSuccess(data.message || `Message sent to ${data.count ?? 0} parent(s)`);
-    },
-    onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to send to class');
-    },
+  const readMutation = useMutation({
+    mutationFn: (id: string) => api.patch(`/messages/${id}/read`),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['messages'] }),
   });
+
+  const toggle = (message: Message) => {
+    const opening = openId !== message.id;
+    setOpenId(opening ? message.id : null);
+    if (opening && box === 'received' && !message.isRead) readMutation.mutate(message.id);
+  };
+
+  const reply = (message: Message) => {
+    setSendToClassMode(false);
+    setForm({
+      ...EMPTY_FORM,
+      receiverId: message.sender?.id ?? '',
+      subject: message.subject ? `Re: ${message.subject.replace(/^(re:\s*)+/i, '')}` : '',
+    });
+    setComposeOpen(true);
+  };
 
   return (
-    <div>
+    <div className="pb-20 md:pb-0">
       <div className="mb-6 sm:mb-8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold text-gray-900">Messages</h1>
-          <p className="text-sm sm:text-base text-gray-600 mt-2">Communicate with teachers and parents</p>
+          <p className="text-sm sm:text-base text-gray-600 mt-2">
+            {isStaff ? 'Communicate with colleagues and parents' : 'Communicate with the school'}
+          </p>
         </div>
-        <button
-          onClick={() => setComposeOpen(true)}
-          className="btn btn-primary flex items-center gap-2 w-full sm:w-auto"
-        >
+        <button onClick={() => setComposeOpen(true)} className="btn btn-primary flex items-center justify-center gap-2 w-full sm:w-auto">
           <Plus className="w-5 h-5" />
           New message
         </button>
       </div>
 
-      <div className="card mb-4">
-        <div className="flex gap-2 border-b border-gray-200 pb-3 mb-4">
+      <div className="flex gap-2 mb-4" role="group" aria-label="Mailbox">
+        {([['received', 'Inbox'], ['sent', 'Sent']] as const).map(([value, label]) => (
           <button
-            onClick={() => setFilterType('received')}
-            className={`px-3 py-1.5 rounded text-sm font-medium ${
-              filterType === 'received' ? 'bg-primary-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
-            }`}
+            key={value}
+            type="button"
+            aria-pressed={box === value}
+            onClick={() => { setBox(value); setOpenId(null); }}
+            className={clsx('px-4 py-2 rounded-lg text-sm font-medium', box === value ? 'bg-primary-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200')}
           >
-            Inbox
+            {label}
           </button>
-          <button
-            onClick={() => setFilterType('sent')}
-            className={`px-3 py-1.5 rounded text-sm font-medium ${
-              filterType === 'sent' ? 'bg-primary-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
-            }`}
-          >
-            Sent
-          </button>
-        </div>
+        ))}
       </div>
 
-      {isLoading ? (
-        <div className="card flex justify-center py-12"><LoadingSpinner /></div>
-      ) : messages && messages.length > 0 ? (
-        <div className="card">
-          <div className="space-y-4">
-            {messages.map((message: any) => (
-              <div key={message.id} className="border-b border-gray-200 pb-4 last:border-0">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="font-medium">{message.subject || 'No Subject'}</p>
-                    <p className="text-sm text-gray-600 mt-1">{message.content}</p>
-                    <p className="text-xs text-gray-500 mt-1">
-                      {new Date(message.createdAt).toLocaleDateString()}
+      <div className="card">
+        {isLoading ? (
+          <div className="flex justify-center py-12"><LoadingSpinner /></div>
+        ) : error ? (
+          <p role="alert" className="text-red-700 text-center py-12">{error.message}</p>
+        ) : !messages?.length ? (
+          <EmptyState
+            icon={<MessageSquare className="w-16 h-16 text-gray-400" />}
+            title={box === 'sent' ? 'No sent messages' : 'No messages'}
+            description={box === 'sent' ? 'Messages you send appear here' : 'Messages sent to you appear here'}
+          />
+        ) : (
+          <ul className="divide-y divide-gray-200">
+            {messages.map((m) => {
+              const other = box === 'sent' ? m.receiver : m.sender;
+              const unread = box === 'received' && !m.isRead;
+              const open = openId === m.id;
+              return (
+                <li key={m.id}>
+                  <button type="button" onClick={() => toggle(m)} aria-expanded={open} className="w-full text-left py-4 hover:bg-gray-50">
+                    <div className="flex items-start justify-between gap-3">
+                      <p className={clsx('text-sm', unread ? 'font-bold text-gray-900' : 'text-gray-700')}>
+                        {box === 'sent' ? 'To ' : ''}{other?.name ?? 'Former user'}
+                      </p>
+                      <span className="text-xs text-gray-500 whitespace-nowrap">
+                        {new Date(m.createdAt).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                      </span>
+                    </div>
+                    <p className={clsx('mt-0.5', unread && 'font-semibold')}>
+                      {m.subject || 'No subject'}
+                      {unread && <span className="badge bg-blue-100 text-blue-800 ml-2">New</span>}
                     </p>
-                  </div>
-                  <span
-                    className={`badge ${
-                      message.isRead
-                        ? 'bg-gray-100 text-gray-800'
-                        : 'bg-blue-100 text-blue-800'
-                    }`}
-                  >
-                    {message.isRead ? 'Read' : 'Unread'}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : (
-        <div className="card">
-          <p className="text-gray-500 text-center py-12">
-            {filterType === 'sent' ? 'No sent messages' : 'No messages found'}
-          </p>
-        </div>
-      )}
+                    <p className={clsx('text-sm text-gray-600 mt-1 break-words', open ? 'whitespace-pre-wrap' : 'line-clamp-1')}>{m.content}</p>
+                  </button>
+                  {open && box === 'received' && m.sender && (
+                    <button type="button" onClick={() => reply(m)} className="btn btn-secondary text-sm inline-flex items-center gap-2 mb-4">
+                      <Reply className="w-4 h-4" />
+                      Reply
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
 
       {composeOpen && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-lg shadow-xl w-full max-w-md max-h-[95vh] overflow-y-auto">
-            <div className="flex items-center justify-between p-6 border-b border-gray-200">
-              <h2 className="text-xl font-semibold text-gray-900">New message</h2>
-              <button onClick={() => setComposeOpen(false)} className="text-gray-400 hover:text-gray-500">
-                <X className="w-6 h-6" />
-              </button>
-            </div>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (sendToClassMode) {
-                  if (!composeForm.classId) {
-                    showError('Select a class');
-                    return;
-                  }
-                  sendToClassMutation.mutate({
-                    classId: composeForm.classId,
-                    subject: composeForm.subject || undefined,
-                    content: composeForm.content,
-                  });
-                } else {
-                  if (!composeForm.receiverId) {
-                    showError('Select a recipient');
-                    return;
-                  }
-                  sendMessageMutation.mutate({
-                    receiverId: composeForm.receiverId,
-                    subject: composeForm.subject || undefined,
-                    content: composeForm.content,
-                  });
-                }
-              }}
-              className="p-6 space-y-4"
-            >
-              <div className="flex items-center gap-2">
+        <Modal title="New message" onClose={closeCompose}>
+          <form onSubmit={(e) => { e.preventDefault(); sendMutation.mutate(); }}>
+            {isStaff && (
+              <label className="flex items-center gap-2 mb-4 text-sm font-medium text-gray-700">
                 <input
                   type="checkbox"
-                  id="sendToClass"
                   checked={sendToClassMode}
-                  onChange={(e) => {
-                    setSendToClassMode(e.target.checked);
-                    setComposeForm((f) => ({ ...f, receiverId: '', classId: '' }));
-                  }}
+                  onChange={(e) => setSendToClassMode(e.target.checked)}
                   className="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
                 />
-                <label htmlFor="sendToClass" className="text-sm font-medium text-gray-700">
-                  Send to entire class (all parents of students in the class)
-                </label>
-              </div>
-
-              {sendToClassMode ? (
-                <FormField label="Class" required>
-                  <Select
-                    required
-                    value={composeForm.classId}
-                    onChange={(e) => setComposeForm({ ...composeForm, classId: e.target.value })}
-                  >
-                    <option value="">Select class</option>
-                    {(recipientClasses as { id: string; name: string; section: string }[]).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} {c.section ? `- ${c.section}` : ''}
-                      </option>
-                    ))}
-                  </Select>
-                  {recipientClasses.length === 0 && !classesLoading && (
-                    <p className="mt-1 text-xs text-gray-500">No classes available for you to message.</p>
-                  )}
-                </FormField>
-              ) : (
-                <FormField label="To" required>
-                  <Select
-                    required
-                    value={composeForm.receiverId}
-                    onChange={(e) => setComposeForm({ ...composeForm, receiverId: e.target.value })}
-                  >
-                    <option value="">Select recipient</option>
-                    {recipientOptions.map((opt: { value: string; label: string }) => (
-                      <option key={opt.value} value={opt.value}>{opt.label}</option>
-                    ))}
-                  </Select>
-                  {recipientOptions.length === 0 && !recipientsLoading && (
-                    <p className="mt-1 text-xs text-gray-500">No recipients available.</p>
-                  )}
-                </FormField>
-              )}
-              <FormField label="Subject">
-                <Input
-                  value={composeForm.subject}
-                  onChange={(e) => setComposeForm({ ...composeForm, subject: e.target.value })}
-                  placeholder="Optional subject"
-                />
+                Send to all parents of a class
+              </label>
+            )}
+            {sendToClassMode ? (
+              <FormField label="Class" required hint={!classesLoading && !recipientClasses.length ? 'No classes available for you to message.' : undefined}>
+                <Select required value={form.classId} onChange={(e) => setForm({ ...form, classId: e.target.value })}>
+                  <option value="">Select class</option>
+                  {recipientClasses.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}{c.section ? ` - ${c.section}` : ''}</option>
+                  ))}
+                </Select>
               </FormField>
-              <FormField label="Message" required>
-                <Textarea
-                  required
-                  rows={5}
-                  value={composeForm.content}
-                  onChange={(e) => setComposeForm({ ...composeForm, content: e.target.value })}
-                  placeholder="Write your message..."
-                />
+            ) : (
+              <FormField label="To" required hint={!recipientsLoading && !recipients.length ? 'No recipients available.' : undefined}>
+                <Select required value={form.receiverId} onChange={(e) => setForm({ ...form, receiverId: e.target.value })}>
+                  <option value="">{recipientsLoading ? 'Loading…' : 'Select recipient'}</option>
+                  {recipients.map((r) => <option key={r.userId} value={r.userId}>{r.label}</option>)}
+                </Select>
               </FormField>
-              <div className="flex justify-end gap-3 pt-4">
-                <button type="button" onClick={() => setComposeOpen(false)} className="btn btn-secondary">
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={sendMessageMutation.isPending || sendToClassMutation.isPending}
-                  className="btn btn-primary flex items-center gap-2"
-                >
-                  {(sendMessageMutation.isPending || sendToClassMutation.isPending) && <LoadingSpinner size="sm" />}
-                  Send
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+            )}
+            <FormField label="Subject">
+              <Input value={form.subject} onChange={(e) => setForm({ ...form, subject: e.target.value })} placeholder="Optional" />
+            </FormField>
+            <FormField label="Message" required>
+              <Textarea required rows={5} maxLength={10000} value={form.content} onChange={(e) => setForm({ ...form, content: e.target.value })} />
+            </FormField>
+            <div className="flex justify-end gap-3">
+              <button type="button" onClick={closeCompose} className="btn btn-secondary">Cancel</button>
+              <button type="submit" disabled={sendMutation.isPending} className="btn btn-primary">
+                {sendMutation.isPending ? 'Sending…' : 'Send'}
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
     </div>
   );
 }
-

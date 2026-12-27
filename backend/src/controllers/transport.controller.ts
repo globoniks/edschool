@@ -1,8 +1,10 @@
 import { Response, NextFunction } from 'express';
 import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
+import { zText } from '../utils/validation.js';
 
 function getSchoolId(req: AuthRequest): string {
   const schoolId = req.user!.schoolId;
@@ -10,12 +12,22 @@ function getSchoolId(req: AuthRequest): string {
   return schoolId;
 }
 
+/** A bus can only be given to an active driver account at the same school. */
+async function assertDriver(schoolId: string, driverId: string | null | undefined) {
+  if (!driverId) return;
+  const driver = await prisma.user.findFirst({
+    where: { id: driverId, schoolId, role: 'DRIVER', isActive: true },
+    select: { id: true },
+  });
+  if (!driver) throw new AppError('Driver not found or inactive', 404);
+}
+
 // --- Buses ---
 const createBusSchema = z.object({
   busNumber: z.string().min(1),
   driverName: z.string().min(1),
-  driverPhone: z.string().optional(),
-  driverId: z.string().nullable().optional(),
+  driverPhone: zText,
+  driverId: zText,
   capacity: z.number().int().positive().optional(),
   isActive: z.boolean().optional(),
 });
@@ -47,6 +59,7 @@ export const createBus = async (req: AuthRequest, res: Response, next: NextFunct
       where: { schoolId_busNumber: { schoolId, busNumber: data.busNumber } },
     });
     if (existing) throw new AppError('Bus number already exists for this school', 400);
+    await assertDriver(schoolId, data.driverId);
     const bus = await prisma.bus.create({
       data: { ...data, schoolId },
     });
@@ -69,6 +82,7 @@ export const updateBus = async (req: AuthRequest, res: Response, next: NextFunct
       });
       if (existing) throw new AppError('Bus number already exists for this school', 400);
     }
+    await assertDriver(schoolId, data.driverId);
     const updated = await prisma.bus.update({
       where: { id },
       data,
@@ -96,14 +110,14 @@ export const deleteBus = async (req: AuthRequest, res: Response, next: NextFunct
 const stopSchema = z.object({
   id: z.string().optional(),
   name: z.string().min(1),
-  latitude: z.number(),
-  longitude: z.number(),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
   orderIndex: z.number().int().min(0),
 });
 
 const createRouteSchema = z.object({
   routeNumber: z.string().min(1),
-  busId: z.string().optional().nullable(),
+  busId: zText,
   pickupPoint: z.string().min(1),
   dropPoint: z.string().min(1),
   isActive: z.boolean().optional(),
@@ -220,27 +234,19 @@ export const deleteRoute = async (req: AuthRequest, res: Response, next: NextFun
 const createAssignmentSchema = z.object({
   studentId: z.string(),
   transportMode: z.enum(['BUS', 'PARENT_PICKUP']),
-  routeId: z.string().optional().nullable(),
-  pickupPoint: z.string().optional(),
-  dropPoint: z.string().optional(),
+  routeId: zText,
+  pickupPoint: zText,
+  dropPoint: zText,
 });
 
 export const listAssignments = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const schoolId = getSchoolId(req);
     const { routeId } = req.query;
-    const students = await prisma.student.findMany({
-      where: { schoolId },
-      select: { id: true },
-    });
-    const studentIds = students.map((s) => s.id);
-    const where: { studentId: { in: string[] }; routeId?: string | null } = {
-      studentId: { in: studentIds },
+    const where: Prisma.StudentTransportWhereInput = {
+      student: { schoolId },
+      ...(typeof routeId === 'string' && routeId && { routeId }),
     };
-    if (routeId && routeId !== '') {
-      const route = await prisma.route.findFirst({ where: { id: routeId as string, schoolId } });
-      if (route) where.routeId = route.id;
-    }
     const assignments = await prisma.studentTransport.findMany({
       where,
       include: {

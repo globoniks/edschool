@@ -6,6 +6,7 @@ import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
 import { useToast } from '../../components/ToastProvider';
 import { clsx } from 'clsx';
+import { todayISO } from '../../utils/dates';
 
 interface Alert {
   id: string;
@@ -42,9 +43,9 @@ export default function ParentAlerts() {
   const queryClient = useQueryClient();
   const { showSuccess } = useToast();
 
-  const { data: alerts, isLoading } = useQuery<Alert[]>({
+  const { data: alerts, isLoading, error } = useQuery<Alert[]>({
     queryKey: ['alerts'],
-    queryFn: () => api.get('/alerts').then((res) => res.data).catch(() => []),
+    queryFn: () => api.get('/alerts').then((res) => res.data),
   });
 
   const markAsReadMutation = useMutation({
@@ -96,7 +97,9 @@ export default function ParentAlerts() {
         </div>
       </div>
 
-      {alerts && alerts.length > 0 ? (
+      {error ? (
+        <p role="alert" className="card text-red-700">{error.message}</p>
+      ) : alerts && alerts.length > 0 ? (
         <div className="space-y-6">
           {Object.entries(groupedAlerts).map(([date, dateAlerts]) => (
             <div key={date}>
@@ -221,6 +224,7 @@ export default function ParentAlerts() {
               </div>
               <button
                 onClick={() => setSelectedAlert(null)}
+                aria-label="Close"
                 className="text-gray-400 hover:text-gray-600"
               >
                 ×
@@ -256,7 +260,7 @@ function groupAlertsByDate(alerts: Alert[]): Record<string, Alert[]> {
   const grouped: Record<string, Alert[]> = {};
 
   alerts.forEach((alert) => {
-    const date = new Date(alert.createdAt).toISOString().split('T')[0];
+    const date = todayISO(new Date(alert.createdAt));
     if (!grouped[date]) {
       grouped[date] = [];
     }
@@ -267,7 +271,7 @@ function groupAlertsByDate(alerts: Alert[]): Record<string, Alert[]> {
 }
 
 function formatDateHeader(dateString: string): string {
-  const date = new Date(dateString);
+  const date = new Date(`${dateString}T00:00`);
   const today = new Date();
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
@@ -289,6 +293,8 @@ function formatTime(dateString: string): string {
   const diffHours = Math.floor(diffMs / 3600000);
   const diffDays = Math.floor(diffMs / 86400000);
 
+  // Fees and homework are dated by when they are due, which can be ahead.
+  if (diffMs < 0) return `Due ${date.toLocaleDateString()}`;
   if (diffMins < 1) return 'Just now';
   if (diffMins < 60) return `${diffMins}m ago`;
   if (diffHours < 24) return `${diffHours}h ago`;

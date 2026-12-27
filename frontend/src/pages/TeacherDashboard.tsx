@@ -5,12 +5,14 @@ import { useAuthStore } from '../store/authStore';
 import { useRoleUI } from '../hooks/useRoleUI';
 import { useToast } from '../components/ToastProvider';
 import api from '../lib/api';
+import { usePermissions } from '../hooks/usePermissions';
 import { Calendar, BookOpen, FileText, Clock, ChevronDown, CheckCircle, PlayCircle, AlertCircle, Zap, Target, Camera, X } from 'lucide-react';
 import LoadingSpinner from '../components/LoadingSpinner';
 import EmptyState from '../components/EmptyState';
 import RoleBasedLayout, { RoleSection } from '../components/RoleBasedLayout';
 import { Button } from '../components/design-system';
 import { clsx } from 'clsx';
+import { assetUrl } from '../lib/platform';
 
 interface Class {
   id: string;
@@ -37,6 +39,7 @@ interface TodaysClass {
 }
 
 export default function TeacherDashboard() {
+  const { canEnterExamMarks } = usePermissions();
   const { user } = useAuthStore();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -106,7 +109,7 @@ export default function TeacherDashboard() {
       showSuccess('Photo shared with class');
     },
     onError: (err: any) => {
-      showError(err?.response?.data?.message || err?.message || 'Failed to share photo');
+      showError(err?.message || err?.message || 'Failed to share photo');
     },
   });
 
@@ -287,6 +290,7 @@ export default function TeacherDashboard() {
             </div>
           </button>
 
+          {canEnterExamMarks() && (
           <button
             onClick={() => handleQuickAction('marks')}
             className="card cursor-pointer hover:shadow-lg transition-all active:scale-95 bg-gradient-to-br from-purple-50 to-purple-100 border-2 border-purple-200"
@@ -301,6 +305,7 @@ export default function TeacherDashboard() {
               </div>
             </div>
           </button>
+          )}
 
           <button
             onClick={handleSharePhotoClick}
@@ -548,13 +553,13 @@ export default function TeacherDashboard() {
               {classMoments.slice(0, 8).map((m: any) => (
                 <div key={m.id} className="rounded-lg overflow-hidden border border-gray-200 bg-gray-50">
                   <a
-                    href={m.imageUrl.startsWith('http') ? m.imageUrl : m.imageUrl}
+                    href={assetUrl(m.imageUrl)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="block aspect-square"
                   >
                     <img
-                      src={m.imageUrl.startsWith('http') ? m.imageUrl : m.imageUrl}
+                      src={assetUrl(m.imageUrl)}
                       alt={m.caption || 'Class photo'}
                       className="w-full h-full object-cover"
                     />

@@ -4,23 +4,27 @@ import { recordAudit } from '../utils/auditLog.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
-import { getParentAccessibleStudents, getTeacherAccessibleClasses } from '../utils/permissions.js';
+import type { Prisma } from '@prisma/client';
+import { assertInSchool, feeStudentScope, studentScope } from '../utils/accessScope.js';
+import { queryString, zDate, zOptionalDate, zOptionalEmail, zText } from '../utils/validation.js';
 
 const createStudentSchema = z.object({
-  admissionNumber: z.string(),
-  firstName: z.string(),
-  lastName: z.string(),
-  dateOfBirth: z.string().transform((str) => new Date(str)),
-  gender: z.string(),
-  bloodGroup: z.string().optional(),
-  photo: z.string().optional(),
-  address: z.string().optional(),
-  phone: z.string().optional(),
-  email: z.string().email().optional(),
-  admissionDate: z.string().transform((str) => new Date(str)).optional(),
-  classId: z.string().optional(),
-  parentIds: z.array(z.string()).optional(),
+  admissionNumber: z.string().trim().min(1),
+  firstName: z.string().trim().min(1),
+  lastName: z.string().trim().min(1),
+  dateOfBirth: zDate,
+  gender: z.string().trim().min(1),
+  bloodGroup: zText,
+  photo: zText,
+  address: zText,
+  phone: zText,
+  email: zOptionalEmail,
+  admissionDate: zOptionalDate,
+  classId: zText,
 });
+
+/** `isActive: true` readmits a student who was deactivated. */
+const updateStudentSchema = createStudentSchema.partial().extend({ isActive: z.boolean().optional() });
 
 const bulkStudentItemSchema = z.object({
   admissionNumber: z.string().min(1),
@@ -30,7 +34,7 @@ const bulkStudentItemSchema = z.object({
   gender: z.string().min(1),
   bloodGroup: z.string().optional(),
   phone: z.string().optional(),
-  email: z.string().email().optional().nullable(),
+  email: zOptionalEmail,
 });
 
 const bulkCreateSchema = z.object({
@@ -54,29 +58,20 @@ export const createStudent = async (
 
     // Check if admission number exists
     const existing = await prisma.student.findUnique({
-      where: { admissionNumber: data.admissionNumber },
+      where: { schoolId_admissionNumber: { schoolId, admissionNumber: data.admissionNumber } },
     });
 
     if (existing) {
       throw new AppError('Admission number already exists', 400);
     }
 
-    const { parentIds, ...studentData } = data;
+    await assertInSchool(schoolId, { classId: data.classId });
 
     const student = await prisma.student.create({
       data: {
-        ...studentData,
+        ...data,
         schoolId,
         admissionDate: data.admissionDate || new Date(),
-        parents: parentIds
-          ? {
-              create: parentIds.map((parentId) => ({
-                parentId,
-                relationship: 'Parent',
-                isPrimary: false,
-              })),
-            }
-          : undefined,
       },
       include: {
         class: true,
@@ -108,76 +103,34 @@ export const getStudents = async (
   next: NextFunction
 ) => {
   try {
-    const schoolId = req.user!.schoolId;
-    const { classId, search, gender, status, page = '1', limit = '20' } = req.query;
+    const { page = '1', limit = '20' } = req.query;
+    const classId = queryString(req.query.classId);
+    const search = queryString(req.query.search);
+    const gender = queryString(req.query.gender);
+    const status = queryString(req.query.status);
 
     const MAX_LIST_LIMIT = 6000; // safe cap for 5k-student schools
-    const limitNum = Math.min(Number(limit) || 20, MAX_LIST_LIMIT);
-    const pageNum = Math.max(1, Number(page) || 1);
+    const limitNum = Math.min(Math.max(1, Math.trunc(Number(limit)) || 20), MAX_LIST_LIMIT);
+    const pageNum = Math.max(1, Math.trunc(Number(page)) || 1);
 
-    const where: any = { schoolId };
-
-    // Students should only see their own record
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id, schoolId },
-        select: { id: true },
-      });
-      if (!me) {
-        throw new AppError('Student not found', 404);
-      }
-      where.id = me.id;
-    }
-    // Parents can only see their own children
-    else if (req.user!.role === 'PARENT') {
-      const parent = await prisma.parent.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (parent) {
-        const accessibleStudentIds = await getParentAccessibleStudents(parent.id);
-        where.id = { in: accessibleStudentIds };
-      } else {
-        where.id = { in: [] }; // No access
-      }
-    }
-    // Teachers can only see students in their assigned classes
-    else if (req.user!.role === 'TEACHER') {
-      const teacher = await prisma.teacher.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (teacher) {
-        const accessibleClassIds = await getTeacherAccessibleClasses(teacher.id);
-        where.classId = { in: accessibleClassIds };
-      } else {
-        where.classId = { in: [] }; // No access
-      }
-    }
-
-    if (classId) {
-      where.classId = classId as string;
-    }
-
-    if (gender) {
-      where.gender = gender as string;
-    }
-
-    if (status) {
-      if (status === 'active') {
-        where.isActive = true;
-      } else if (status === 'inactive') {
-        where.isActive = false;
-      }
-    }
-
-    if (search) {
-      where.OR = [
-        { firstName: { contains: search as string, mode: 'insensitive' } },
-        { lastName: { contains: search as string, mode: 'insensitive' } },
-        { admissionNumber: { contains: search as string, mode: 'insensitive' } },
-      ];
-    }
+    const where: Prisma.StudentWhereInput = {
+      AND: [
+        await studentScope(req),
+        {
+          ...(classId && { classId }),
+          ...(gender && { gender }),
+          ...(status === 'active' && { isActive: true }),
+          ...(status === 'inactive' && { isActive: false }),
+          ...(search && {
+            OR: [
+              { firstName: { contains: search, mode: 'insensitive' } },
+              { lastName: { contains: search, mode: 'insensitive' } },
+              { admissionNumber: { contains: search, mode: 'insensitive' } },
+            ],
+          }),
+        },
+      ],
+    };
 
     const [students, total] = await Promise.all([
       prisma.student.findMany({
@@ -218,20 +171,9 @@ export const getStudent = async (
 ) => {
   try {
     const { id } = req.params;
-    const schoolId = req.user!.schoolId;
-
-    const where: any = { id, schoolId };
-
-    // Students can only fetch their own profile
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id, schoolId },
-        select: { id: true },
-      });
-      if (!me || me.id !== id) {
-        throw new AppError('Forbidden', 403);
-      }
-    }
+    const where: Prisma.StudentWhereInput = { AND: [await studentScope(req), { id }] };
+    // A teacher or HR sub-admin may open the record, but not the family's fees.
+    const canSeeFees = await feeStudentScope(req).then(() => true, () => false);
 
     const student = await prisma.student.findFirst({
       where,
@@ -254,6 +196,7 @@ export const getStudent = async (
           orderBy: { createdAt: 'desc' },
         },
         feePayments: {
+          where: canSeeFees ? {} : { id: { in: [] } },
           include: {
             feeStructure: true,
           },
@@ -278,14 +221,10 @@ export const updateStudent = async (
   next: NextFunction
 ) => {
   try {
-    // Students cannot update student records
-    if (req.user!.role === 'STUDENT') {
-      throw new AppError('Students cannot modify student records', 403);
-    }
-
     const { id } = req.params;
     const schoolId = req.user!.schoolId;
-    const data = createStudentSchema.partial().parse(req.body);
+    const { admissionDate, ...rest } = updateStudentSchema.parse(req.body);
+    const data = { ...rest, ...(admissionDate && { admissionDate }) };
 
     const student = await prisma.student.findFirst({
       where: { id, schoolId },
@@ -294,6 +233,8 @@ export const updateStudent = async (
     if (!student) {
       throw new AppError('Student not found', 404);
     }
+
+    await assertInSchool(schoolId, { classId: data.classId });
 
     const updated = await prisma.student.update({
       where: { id },
@@ -357,6 +298,13 @@ export const deleteStudent = async (
   }
 };
 
+/** A row's failure in words an admin can act on; Prisma's own message quotes the query. */
+const rowError = (err: unknown): string => {
+  if ((err as { code?: string })?.code === 'P2002') return 'Admission number already exists';
+  console.error('[students] row failed', err);
+  return 'Could not be saved. Check the values in this row';
+};
+
 /** POST /api/students/bulk - create multiple students and assign to a class */
 export const bulkCreateStudents = async (
   req: AuthRequest,
@@ -376,6 +324,7 @@ export const bulkCreateStudents = async (
 
     const existingAdmissionNumbers = await prisma.student.findMany({
       where: {
+        schoolId,
         admissionNumber: { in: data.students.map((s) => s.admissionNumber) },
       },
       select: { admissionNumber: true },
@@ -390,9 +339,9 @@ export const bulkCreateStudents = async (
     const created: any[] = [];
     for (const s of toCreate) {
       try {
-        const dob = new Date(s.dateOfBirth);
-        if (isNaN(dob.getTime())) {
-          errors.push({ admissionNumber: s.admissionNumber, message: 'Invalid date of birth' });
+        const dob = parseBirthDate(s.dateOfBirth);
+        if (!dob) {
+          errors.push({ admissionNumber: s.admissionNumber, message: 'Invalid date of birth (use YYYY-MM-DD or DD/MM/YYYY)' });
           continue;
         }
         const student = await prisma.student.create({
@@ -413,7 +362,7 @@ export const bulkCreateStudents = async (
         });
         created.push(student);
       } catch (err: any) {
-        errors.push({ admissionNumber: s.admissionNumber, message: err?.message || 'Failed to create' });
+        errors.push({ admissionNumber: s.admissionNumber, message: rowError(err) });
       }
     }
 
@@ -459,39 +408,41 @@ export const bulkAssignClass = async (
 };
 
 /** Parse a single CSV line respecting quoted fields (RFC 4180 style) */
-function parseCSVLine(line: string): string[] {
-  const result: string[] = [];
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === '"') {
-      let field = '';
-      i++;
-      while (i < line.length) {
-        if (line[i] === '"') {
-          if (line[i + 1] === '"') {
-            field += '"';
-            i += 2;
-          } else {
-            i++;
-            break;
-          }
-        } else {
-          field += line[i];
-          i++;
-        }
-      }
-      result.push(field);
-    } else {
-      let field = '';
-      while (i < line.length && line[i] !== ',') {
-        field += line[i];
-        i++;
-      }
-      result.push(field.trim());
-      if (line[i] === ',') i++;
-    }
+export function parseCSVLine(line: string): string[] {
+  const fields: string[] = [];
+  let field = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quoted) {
+      if (c !== '"') field += c;
+      else if (line[i + 1] === '"') field += line[++i];
+      else quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === ',') {
+      fields.push(field.trim());
+      field = '';
+    } else field += c;
   }
-  return result;
+  fields.push(field.trim());
+  return fields;
+}
+
+/**
+ * YYYY-MM-DD, or day first (DD/MM/YYYY, DD-MM-YYYY) as schools here write it.
+ * `new Date('05/08/2012')` would quietly read that as 8 May.
+ */
+export function parseBirthDate(value: string): Date | null {
+  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:T.*)?$/.exec(value);
+  const dayFirst = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/.exec(value);
+  const [y, m, d] = iso
+    ? [iso[1], iso[2], iso[3]].map(Number)
+    : dayFirst
+      ? [dayFirst[3], dayFirst[2], dayFirst[1]].map(Number)
+      : [0, 0, 0];
+  const date = new Date(Date.UTC(y, m - 1, d));
+  const real = date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+  return real && y >= 1900 ? date : null;
 }
 
 /** Map CSV headers to our field names (case-insensitive, flexible) */
@@ -537,7 +488,7 @@ export const importStudentsCSV = async (
       throw new AppError('Class not found', 404);
     }
 
-    const lines = csvRaw.split(/\r?\n/).map((l: string) => l.trim()).filter(Boolean);
+    const lines = csvRaw.replace(/^\uFEFF/, '').split(/\r?\n/).map((l: string) => l.trim()).filter(Boolean);
     if (lines.length < 2) {
       throw new AppError('CSV must have a header row and at least one data row', 400);
     }
@@ -575,6 +526,10 @@ export const importStudentsCSV = async (
       const email = (record.email || record['Email'] || '').trim() || undefined;
       const phone = (record.phone || record['Phone'] || '').trim() || undefined;
 
+      if (email && !z.string().email().safeParse(email).success) {
+        errors.push({ row: rowNum, admissionNumber, message: 'Invalid email address' });
+        continue;
+      }
       if (!admissionNumber || !firstName || !lastName || !dateOfBirth || !gender) {
         errors.push({ row: rowNum, admissionNumber: admissionNumber || undefined, message: 'Missing required field (Admission Number, First Name, Last Name, Date of Birth, Gender)' });
         continue;
@@ -589,9 +544,9 @@ export const importStudentsCSV = async (
         continue;
       }
 
-      const dob = new Date(dateOfBirth);
-      if (isNaN(dob.getTime())) {
-        errors.push({ row: rowNum, admissionNumber, message: 'Invalid date of birth' });
+      const dob = parseBirthDate(dateOfBirth);
+      if (!dob) {
+        errors.push({ row: rowNum, admissionNumber, message: 'Invalid date of birth (use YYYY-MM-DD or DD/MM/YYYY)' });
         continue;
       }
 
@@ -607,6 +562,7 @@ export const importStudentsCSV = async (
             gender,
             email: email || undefined,
             phone: phone || undefined,
+            bloodGroup: record.bloodGroup || undefined,
             admissionDate: new Date(),
           },
           include: { class: true },
@@ -614,7 +570,7 @@ export const importStudentsCSV = async (
         created.push(student);
         existingSet.add(admissionNumber);
       } catch (err: any) {
-        errors.push({ row: rowNum, admissionNumber, message: err?.message || 'Failed to create' });
+        errors.push({ row: rowNum, admissionNumber, message: rowError(err) });
       }
     }
 

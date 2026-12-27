@@ -1,20 +1,22 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
+import { recordAudit } from '../utils/auditLog.js';
+import { zOptionalEmail, zText } from '../utils/validation.js';
 
 const createSchoolSchema = z.object({
-  name: z.string().min(1),
-  code: z.string().min(1),
-  address: z.string().optional(),
-  phone: z.string().optional(),
-  email: z.string().email().optional(),
-  logo: z.string().optional(),
+  name: z.string().trim().min(1),
+  code: z.string().trim().min(1),
+  address: zText,
+  phone: zText,
+  email: zOptionalEmail,
+  logo: zText,
 });
 
 export const createSchool = async (
-  req: Request,
+  req: AuthRequest,
   res: Response,
   next: NextFunction
 ) => {
@@ -32,6 +34,14 @@ export const createSchool = async (
 
     const school = await prisma.school.create({
       data,
+    });
+
+    await recordAudit(req, {
+      action: 'school.created',
+      entity: 'School',
+      entityId: school.id,
+      summary: `Created school ${school.name} (${school.code})`,
+      schoolId: school.id,
     });
 
     res.status(201).json(school);
@@ -126,6 +136,15 @@ export const updateSchool = async (
     const school = await prisma.school.update({
       where: { id },
       data,
+    });
+
+    await recordAudit(req, {
+      action: 'school.updated',
+      entity: 'School',
+      entityId: school.id,
+      summary: `Updated school settings for ${school.name}`,
+      metadata: { changedFields: Object.keys(data) },
+      schoolId: school.id,
     });
 
     res.json(school);

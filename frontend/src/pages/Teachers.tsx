@@ -13,6 +13,9 @@ import FilterPanel from '../components/FilterPanel';
 import ImageUpload from '../components/ImageUpload';
 import ConfirmDialog from '../components/ConfirmDialog';
 import { FormField, Input, Select } from '../components/FormField';
+import { saveFile } from '../utils/saveFile';
+import { assetUrl } from '../lib/platform';
+import TemporaryPasswordDialog, { type IssuedLogin } from '../components/TemporaryPasswordDialog';
 
 export default function Teachers() {
   const [search, setSearch] = useState('');
@@ -25,6 +28,8 @@ export default function Teachers() {
   const [selectedTeachers, setSelectedTeachers] = useState<any[]>([]);
   const [viewTeacherId, setViewTeacherId] = useState<string | null>(null);
   const [editTeacherId, setEditTeacherId] = useState<string | null>(null);
+  const [createLogin, setCreateLogin] = useState(true);
+  const [issuedLogin, setIssuedLogin] = useState<IssuedLogin | null>(null);
   const queryClient = useQueryClient();
   const { showSuccess, showError } = useToast();
 
@@ -71,7 +76,8 @@ export default function Teachers() {
 
   const createTeacherMutation = useMutation({
     mutationFn: (data: any) => api.post('/teachers', data),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      if (res.data?.temporaryPassword) setIssuedLogin(res.data);
       queryClient.invalidateQueries({ queryKey: ['teachers'] });
       setIsModalOpen(false);
       setFormData({
@@ -88,7 +94,7 @@ export default function Teachers() {
       showSuccess('Teacher created successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create teacher');
+      showError(error?.message || 'Failed to create teacher');
     },
   });
 
@@ -102,8 +108,17 @@ export default function Teachers() {
       showSuccess('Teacher updated successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to update teacher');
+      showError(error?.message || 'Failed to update teacher');
     },
+  });
+
+  const reactivateMutation = useMutation({
+    mutationFn: (id: string) => api.patch(`/teachers/${id}`, { isActive: true }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['teachers'] });
+      showSuccess('Teacher reactivated');
+    },
+    onError: (error: any) => showError(error?.message || 'Failed to reactivate the teacher'),
   });
 
   const deleteTeacherMutation = useMutation({
@@ -114,7 +129,7 @@ export default function Teachers() {
       showSuccess('Teacher deactivated successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to delete teacher');
+      showError(error?.message || 'Failed to deactivate the teacher');
     },
   });
 
@@ -129,7 +144,7 @@ export default function Teachers() {
       showSuccess('Teacher(s) deactivated successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to delete teachers');
+      showError(error?.message || 'Failed to deactivate the teachers');
     },
   });
 
@@ -189,7 +204,7 @@ export default function Teachers() {
         <div className="flex items-center gap-3">
           {teacher.photo && (
             <img
-              src={teacher.photo}
+              src={assetUrl(teacher.photo)}
               alt={`${teacher.firstName} ${teacher.lastName}`}
               className="w-10 h-10 rounded-full object-cover"
             />
@@ -237,15 +252,22 @@ export default function Teachers() {
           >
             Edit
           </button>
-          <button
-            onClick={() => setDeleteConfirm({ id: teacher.id, name: `${teacher.firstName} ${teacher.lastName}` })}
-            className="text-red-600 hover:text-red-700 text-sm"
-          >
-            Delete
-          </button>
+          {teacher.isActive ? (
+            <button
+              onClick={() => setDeleteConfirm({ id: teacher.id, name: `${teacher.firstName} ${teacher.lastName}` })}
+              className="text-red-600 hover:text-red-700 text-sm"
+            >
+              Deactivate
+            </button>
+          ) : (
+            <button onClick={() => reactivateMutation.mutate(teacher.id)} className="text-green-700 hover:text-green-800 text-sm">
+              Reactivate
+            </button>
+          )}
         </div>
       ),
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mutate is stable
   ], []);
 
   const filterOptions = useMemo(() => [
@@ -276,6 +298,7 @@ export default function Teachers() {
     e.preventDefault();
     createTeacherMutation.mutate({
       ...formData,
+      createLogin,
       photo: selectedPhoto || undefined,
     });
   };
@@ -318,16 +341,10 @@ export default function Teachers() {
                 const response = await api.get(`/export/teachers?${params.toString()}`, {
                   responseType: 'blob',
                 });
-                const url = window.URL.createObjectURL(new Blob([response.data]));
-                const link = document.createElement('a');
-                link.href = url;
-                link.setAttribute('download', `teachers_${Date.now()}.csv`);
-                document.body.appendChild(link);
-                link.click();
-                link.remove();
+                await saveFile(new Blob([response.data]), `teachers_${Date.now()}.csv`);
                 showSuccess('Teachers exported successfully');
               } catch (error: any) {
-                showError(error.response?.data?.message || 'Failed to export teachers');
+                showError(error?.message || 'Failed to export teachers');
               }
             }}
             className="btn btn-secondary flex items-center justify-center w-full sm:w-auto"
@@ -381,17 +398,10 @@ export default function Teachers() {
                     const response = await api.get(`/export/teachers?${params.toString()}`, {
                       responseType: 'blob',
                     });
-                    const url = window.URL.createObjectURL(new Blob([response.data]));
-                    const link = document.createElement('a');
-                    link.href = url;
-                    link.setAttribute('download', `teachers_selected_${Date.now()}.csv`);
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    window.URL.revokeObjectURL(url);
+                    await saveFile(new Blob([response.data]), `teachers_selected_${Date.now()}.csv`);
                     showSuccess('Selected teachers exported successfully');
                   } catch (error: any) {
-                    showError(error.response?.data?.message || 'Failed to export selected teachers');
+                    showError(error?.message || 'Failed to export selected teachers');
                   }
                 }}
                 className="btn btn-secondary text-sm"
@@ -402,7 +412,7 @@ export default function Teachers() {
                 onClick={() => setBulkDeleteConfirm(true)}
                 className="btn btn-danger text-sm"
               >
-                Delete Selected
+                Deactivate Selected
               </button>
               <button
                 onClick={() => setSelectedTeachers([])}
@@ -455,9 +465,9 @@ export default function Teachers() {
           isOpen={!!deleteConfirm}
           onClose={() => setDeleteConfirm(null)}
           onConfirm={() => deleteTeacherMutation.mutate(deleteConfirm.id)}
-          title="Delete Teacher"
-          message={`Are you sure you want to deactivate ${deleteConfirm.name}?`}
-          confirmText="Delete"
+          title="Deactivate teacher"
+          message={`${deleteConfirm.name} will be signed out and lose access. Records are kept, and you can reactivate them later.`}
+          confirmText="Deactivate"
           variant="danger"
           isLoading={deleteTeacherMutation.isPending}
         />
@@ -468,9 +478,9 @@ export default function Teachers() {
           isOpen={bulkDeleteConfirm}
           onClose={() => setBulkDeleteConfirm(false)}
           onConfirm={() => bulkDeleteMutation.mutate(selectedTeachers.map((t) => t.id))}
-          title="Delete Selected Teachers"
-          message={`Are you sure you want to deactivate ${selectedTeachers.length} teacher(s)? This action cannot be undone.`}
-          confirmText="Delete All"
+          title="Deactivate selected teachers"
+          message={`${selectedTeachers.length} teacher(s) will be signed out and lose access. You can reactivate them later.`}
+          confirmText="Deactivate all"
           variant="danger"
           isLoading={bulkDeleteMutation.isPending}
         />
@@ -491,7 +501,7 @@ export default function Teachers() {
                 <div className="space-y-4">
                   <div className="flex items-start gap-4">
                     {teacherDetail.photo && (
-                      <img src={teacherDetail.photo} alt="" className="w-20 h-20 rounded-full object-cover" />
+                      <img src={assetUrl(teacherDetail.photo)} alt="" className="w-20 h-20 rounded-full object-cover" />
                     )}
                     <div>
                       <h3 className="text-lg font-semibold">{teacherDetail.firstName} {teacherDetail.lastName}</h3>
@@ -687,9 +697,10 @@ export default function Teachers() {
                     onChange={(e) => setFormData({ ...formData, employeeId: e.target.value })}
                   />
                 </FormField>
-                <FormField label="Email">
+                <FormField label="Email" required={createLogin}>
                   <Input
                     type="email"
+                    required={createLogin}
                     value={formData.email}
                     onChange={(e) => setFormData({ ...formData, email: e.target.value })}
                   />
@@ -719,6 +730,11 @@ export default function Teachers() {
                   />
                 </FormField>
               </div>
+
+              <label className="flex items-center gap-2 text-sm text-gray-700">
+                <input type="checkbox" checked={createLogin} onChange={(e) => setCreateLogin(e.target.checked)} className="rounded border-gray-300" />
+                Create a login for this teacher (a one-time password is shown after saving)
+              </label>
 
               <div className="border-t border-gray-200 pt-6">
                 <div className="flex items-center justify-between mb-4">
@@ -801,6 +817,8 @@ export default function Teachers() {
           </div>
         </div>
       )}
+
+      <TemporaryPasswordDialog login={issuedLogin} onClose={() => setIssuedLogin(null)} />
     </div>
   );
 }

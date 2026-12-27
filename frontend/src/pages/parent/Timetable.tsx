@@ -6,6 +6,7 @@ import { Clock, Printer } from 'lucide-react';
 import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
 import { clsx } from 'clsx';
+import { isNativeApp } from '../../lib/platform';
 
 interface TimetableEntry {
   id: string;
@@ -18,7 +19,7 @@ interface TimetableEntry {
   class?: { name: string };
 }
 
-const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
+const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export default function ParentTimetable() {
   const { user } = useAuthStore();
@@ -34,15 +35,12 @@ export default function ParentTimetable() {
   const activeChild = selectedChildId
     ? children.find((c: any) => c.studentId === selectedChildId)
     : children[0];
-  const classId = activeChild?.classId;
+  const classId = activeChild?.class?.id;
 
   const { data: timetableEntries } = useQuery<TimetableEntry[]>({
     queryKey: ['timetable', classId],
-    queryFn: () => {
-      const params = classId ? `?classId=${encodeURIComponent(classId)}` : '';
-      return api.get(`/timetables${params}`).then((res) => res.data).catch(() => []);
-    },
-    enabled: user?.role === 'PARENT',
+    queryFn: () => api.get('/timetables', { params: { classId } }).then((res) => res.data),
+    enabled: !!classId,
   });
 
   const { timeSlots, grid } = useMemo(() => {
@@ -51,14 +49,15 @@ export default function ParentTimetable() {
     const grid: Record<string, Record<number, TimetableEntry>> = {};
     slots.forEach((slot) => { grid[slot] = {}; });
     timetableEntries.forEach((entry) => {
-      if (entry.dayOfWeek >= 1 && entry.dayOfWeek <= 5) {
-        const key = `${entry.startTime}-${entry.endTime}`;
-        if (!grid[key]) grid[key] = {};
-        grid[key][entry.dayOfWeek] = entry;
-      }
+      grid[`${entry.startTime}-${entry.endTime}`][entry.dayOfWeek] = entry;
     });
     return { timeSlots: slots, grid };
   }, [timetableEntries]);
+
+  // Monday to Friday always; weekend columns only when there are lessons.
+  const days = [1, 2, 3, 4, 5, 6, 0].filter(
+    (d) => (d >= 1 && d <= 5) || timetableEntries?.some((e) => e.dayOfWeek === d)
+  );
 
   if (isLoading) {
     return (
@@ -77,13 +76,15 @@ export default function ParentTimetable() {
             Weekly schedule for {activeChild?.class?.name || 'your child'}
           </p>
         </div>
-        <button
-          onClick={() => window.print()}
-          className="btn btn-secondary flex items-center gap-2"
-        >
-          <Printer className="w-4 h-4" />
-          Print
-        </button>
+        {!isNativeApp && (
+          <button
+            onClick={() => window.print()}
+            className="btn btn-secondary flex items-center gap-2"
+          >
+            <Printer className="w-4 h-4" />
+            Print
+          </button>
+        )}
       </div>
 
       {/* Child selector */}
@@ -114,7 +115,7 @@ export default function ParentTimetable() {
               <thead>
                 <tr className="bg-gray-50">
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase">Time</th>
-                  {DAYS.map((day) => (
+                  {days.map((d) => DAYS[d]).map((day) => (
                     <th key={day} className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase">{day}</th>
                   ))}
                 </tr>
@@ -127,7 +128,7 @@ export default function ParentTimetable() {
                       <td className="px-4 py-3 text-sm font-medium text-gray-700 whitespace-nowrap">
                         {start} – {end}
                       </td>
-                      {[1, 2, 3, 4, 5].map((dayOfWeek) => {
+                      {days.map((dayOfWeek) => {
                         const entry = grid[slot]?.[dayOfWeek];
                         return (
                           <td key={dayOfWeek} className="px-4 py-3 text-sm text-gray-600">

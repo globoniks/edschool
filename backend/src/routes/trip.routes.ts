@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   startTrip,
   endTrip,
+  postDriverLocation,
   getActiveTrip,
   getDriverBuses,
   getTripHistory,
@@ -26,6 +27,7 @@ tripRoutes.use(authenticate);
 // Driver endpoints
 tripRoutes.post('/start', authorize('DRIVER'), startTrip);
 tripRoutes.patch('/:id/end', authorize('DRIVER'), endTrip);
+tripRoutes.post('/location', authorize('DRIVER'), postDriverLocation);
 tripRoutes.get('/active', authorize('DRIVER'), getActiveTrip);
 tripRoutes.get('/my-buses', authorize('DRIVER'), getDriverBuses);
 tripRoutes.get('/history', authorize('DRIVER'), getTripHistory);

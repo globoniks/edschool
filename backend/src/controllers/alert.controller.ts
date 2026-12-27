@@ -1,11 +1,23 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
-import { z } from 'zod';
+import { ensureSubmissions } from '../utils/homeworkSubmissions.js';
+import { daysUntil } from '../utils/schoolTime.js';
+
+const plural = (n: number) => `${n} day${n === 1 ? '' : 's'}`;
+
+const dueText = (days: number) =>
+  days < 0 ? `was due ${plural(-days)} ago` : days === 0 ? 'is due today' : `is due in ${plural(days)}`;
 
 /** Build raw alerts for a parent (no read state). */
 async function buildAlertsForParent(userId: string) {
+  await ensureSubmissions(
+    await prisma.student.findMany({
+      where: { parents: { some: { parent: { userId } } } },
+      select: { id: true, classId: true, createdAt: true },
+    })
+  );
   const parent = await prisma.parent.findFirst({
       where: { userId },
       include: {
@@ -16,12 +28,12 @@ async function buildAlertsForParent(userId: string) {
                 class: true,
                 attendances: {
                   where: {
+                    status: 'ABSENT',
                     date: {
                       gte: new Date(new Date().setDate(new Date().getDate() - 7)), // Last 7 days
                     },
                   },
                   orderBy: { date: 'desc' },
-                  take: 1,
                 },
                 feePayments: {
                   where: {
@@ -33,7 +45,6 @@ async function buildAlertsForParent(userId: string) {
                     },
                   },
                   orderBy: { dueDate: 'asc' },
-                  take: 5,
                 },
                 homeworkSubmissions: {
                   include: {
@@ -44,20 +55,25 @@ async function buildAlertsForParent(userId: string) {
                     },
                   },
                   where: {
-                    status: {
-                      in: ['PENDING', 'OVERDUE'],
+                    status: 'PENDING',
+                    homework: {
+                      status: 'ACTIVE',
+                      // Due within two days, or missed in the past week.
+                      dueDate: {
+                        gte: new Date(Date.now() - 8 * 86_400_000),
+                        lte: new Date(Date.now() + 3 * 86_400_000),
+                      },
                     },
                   },
-                  orderBy: { createdAt: 'desc' },
-                  take: 5,
+                  orderBy: { homework: { dueDate: 'asc' } },
                 },
                 examMarks: {
                   include: {
                     exam: true,
                     subject: true,
                   },
+                  where: { createdAt: { gte: new Date(Date.now() - 7 * 86_400_000) } },
                   orderBy: { createdAt: 'desc' },
-                  take: 5,
                 },
               },
             },
@@ -75,14 +91,14 @@ async function buildAlertsForParent(userId: string) {
     if (!student) return;
 
     student.feePayments?.forEach((fee) => {
-      const daysUntilDue = Math.ceil(
-        (new Date(fee.dueDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24)
-      );
+      const days = daysUntil(fee.dueDate);
+      const amount = Math.max(0, fee.finalAmount - fee.amountPaid).toLocaleString('en-IN');
       alerts.push({
-        id: `fee-${fee.id}`,
-        title: 'Fee Payment Due',
-        message: `Fee payment of ₹${fee.finalAmount - (fee.amount || 0)} is due ${daysUntilDue <= 0 ? 'today' : `in ${daysUntilDue} day${daysUntilDue !== 1 ? 's' : ''}`} for ${student.firstName} ${student.lastName}`,
-        type: daysUntilDue <= 0 ? 'urgent' : 'warning',
+        // Its own id once overdue, so having read the reminder does not hide it.
+        id: `fee-${days < 0 ? 'overdue-' : ''}${fee.id}`,
+        title: days < 0 ? 'Fee Overdue' : 'Fee Payment Due',
+        message: `Fee payment of ₹${amount} for ${student.firstName} ${student.lastName} ${dueText(days)}`,
+        type: days <= 0 ? 'urgent' : 'warning',
         createdAt: fee.dueDate,
       });
     });
@@ -93,28 +109,15 @@ async function buildAlertsForParent(userId: string) {
     if (!student) return;
 
     student.homeworkSubmissions?.forEach((sub) => {
-      if (sub.status === 'OVERDUE') {
-        alerts.push({
-          id: `homework-overdue-${sub.id}`,
-          title: 'Homework Overdue',
-          message: `${sub.homework.title} is overdue for ${student.firstName} ${student.lastName}`,
-          type: 'urgent',
-          createdAt: sub.homework.dueDate,
-        });
-      } else if (sub.status === 'PENDING') {
-        const daysUntilDue = Math.ceil(
-          (new Date(sub.homework.dueDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24)
-        );
-        if (daysUntilDue <= 2) {
-          alerts.push({
-            id: `homework-due-${sub.id}`,
-            title: 'Homework Due Soon',
-            message: `${sub.homework.title} is due ${daysUntilDue <= 0 ? 'today' : `in ${daysUntilDue} day${daysUntilDue !== 1 ? 's' : ''}`} for ${student.firstName} ${student.lastName}`,
-            type: daysUntilDue <= 0 ? 'urgent' : 'warning',
-            createdAt: sub.homework.dueDate,
-          });
-        }
-      }
+      const days = daysUntil(sub.homework.dueDate);
+      if (days > 2) return;
+      alerts.push({
+        id: `homework-${days < 0 ? 'overdue' : 'due'}-${sub.id}`,
+        title: days < 0 ? 'Homework Overdue' : 'Homework Due Soon',
+        message: `${sub.homework.title} for ${student.firstName} ${student.lastName} ${dueText(days)}`,
+        type: days <= 0 ? 'urgent' : 'warning',
+        createdAt: sub.homework.dueDate,
+      });
     });
   });
 
@@ -123,18 +126,13 @@ async function buildAlertsForParent(userId: string) {
     if (!student) return;
 
     student.examMarks?.forEach((mark) => {
-      const daysSinceResult = Math.floor(
-        (Date.now() - new Date(mark.createdAt).getTime()) / (1000 * 60 * 60 * 24)
-      );
-      if (daysSinceResult <= 7) {
-        alerts.push({
-          id: `exam-result-${mark.id}`,
-          title: 'New Exam Result',
-          message: `Exam result for ${mark.exam?.name || 'Exam'} - ${mark.subject?.name || 'Subject'} is available for ${student.firstName} ${student.lastName}`,
-          type: 'info',
-          createdAt: mark.createdAt,
-        });
-      }
+      alerts.push({
+        id: `exam-result-${mark.id}`,
+        title: 'New Exam Result',
+        message: `Exam result for ${mark.exam?.name || 'Exam'} - ${mark.subject?.name || 'Subject'} is available for ${student.firstName} ${student.lastName}`,
+        type: 'info',
+        createdAt: mark.createdAt,
+      });
     });
   });
 
@@ -142,16 +140,15 @@ async function buildAlertsForParent(userId: string) {
     const student = ps.student;
     if (!student) return;
 
-    const recentAttendance = student.attendances?.[0];
-    if (recentAttendance && recentAttendance.status === 'ABSENT') {
+    student.attendances?.forEach((absence) => {
       alerts.push({
-        id: `attendance-${recentAttendance.id}`,
+        id: `attendance-${absence.id}`,
         title: 'Absence Recorded',
-        message: `${student.firstName} ${student.lastName} was marked absent on ${new Date(recentAttendance.date).toLocaleDateString()}`,
+        message: `${student.firstName} ${student.lastName} was marked absent on ${absence.date.toLocaleDateString('en-IN', { timeZone: 'UTC', dateStyle: 'medium' })}`,
         type: 'warning',
-        createdAt: recentAttendance.date,
+        createdAt: absence.date,
       });
-    }
+    });
   });
 
   alerts.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -227,4 +224,3 @@ export const markAllAlertsAsRead = async (
     next(error);
   }
 };
-

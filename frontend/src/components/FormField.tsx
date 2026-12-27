@@ -1,4 +1,4 @@
-import { forwardRef, ReactNode } from 'react';
+import { forwardRef, ReactNode, cloneElement, isValidElement, useId } from 'react';
 import { clsx } from 'clsx';
 
 interface FormFieldProps {
@@ -12,15 +12,19 @@ interface FormFieldProps {
 
 export const FormField = forwardRef<HTMLDivElement, FormFieldProps>(
   ({ label, error, required, hint, children, className }, ref) => {
+    // Tie the label to its control, so clicking it focuses the field and screen readers announce it.
+    const generatedId = useId();
+    const control = isValidElement<{ id?: string }>(children) ? children : null;
+    const controlId = control ? control.props.id ?? generatedId : undefined;
     return (
       <div ref={ref} className={clsx('mb-4', className)}>
         {label && (
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+          <label htmlFor={controlId} className="block text-sm font-medium text-gray-700 mb-2">
             {label}
             {required && <span className="text-red-500 ml-1">*</span>}
           </label>
         )}
-        {children}
+        {control ? cloneElement(control, { id: controlId }) : children}
         {hint && !error && <p className="mt-1 text-sm text-gray-500">{hint}</p>}
         {error && <p className="mt-1 text-sm text-red-600">{error}</p>}
       </div>

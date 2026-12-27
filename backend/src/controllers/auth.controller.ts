@@ -7,10 +7,12 @@ import { prisma } from '../lib/prisma.js';
 import { getUserPermissions } from '../utils/permissions.js';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { recordAudit } from '../utils/auditLog.js';
+import { generateTempPassword } from '../utils/tempPassword.js';
 
 const registerSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(8),
+  email: z.string().trim().toLowerCase().email(),
+  /** Omit to have a temporary one generated and returned once. */
+  password: z.string().min(8).max(128).optional(),
   role: z.enum([
     'SUPER_ADMIN',
     'SCHOOL_ADMIN',
@@ -28,9 +30,12 @@ const registerSchema = z.object({
 });
 
 const loginSchema = z.object({
-  email: z.string().email(),
-  password: z.string(),
+  email: z.string().trim().email(),
+  password: z.string().max(128),
 });
+
+/** Compared against when the account doesn't exist, so both failures take the same time. */
+const DUMMY_HASH = '$2a$10$CwTycUXWue0Thq9StjUM0uJ8i1Q0v7i9l0p7eE1Hn6E6m1Yz0y6bW';
 
 /**
  * Create a user account.
@@ -68,11 +73,11 @@ export const register = async (
       }
     }
 
-    // A school admin always creates inside their own tenant; a super admin must
-    // say which tenant, rather than silently creating an orphaned ('') user.
-    const schoolId = isSuperAdmin ? data.schoolId : actor.schoolId;
-    if (!schoolId && data.role !== 'SUPER_ADMIN') {
-      throw new AppError('schoolId is required', 400);
+    // A school admin always creates inside their own tenant; a super admin may
+    // name one and otherwise creates in their own.
+    const schoolId = isSuperAdmin ? data.schoolId ?? actor.schoolId : actor.schoolId;
+    if (!(await prisma.school.findUnique({ where: { id: schoolId }, select: { id: true } }))) {
+      throw new AppError('School not found', 404);
     }
 
     // Check if user exists
@@ -85,7 +90,8 @@ export const register = async (
     }
 
     // Hash password
-    const hashedPassword = await hashPassword(data.password);
+    const password = data.password ?? generateTempPassword();
+    const hashedPassword = await hashPassword(password);
 
     // Create user
     const user = await prisma.user.create({
@@ -93,7 +99,7 @@ export const register = async (
         email: data.email,
         password: hashedPassword,
         role: data.role,
-        schoolId: schoolId || '',
+        schoolId,
         // The admin chose this password, so the owner must set their own.
         mustChangePassword: true,
         profile: data.profile ? {
@@ -104,14 +110,6 @@ export const register = async (
         profile: true,
         school: true,
       },
-    });
-
-    // Generate token
-    const token = generateToken({
-      id: user.id,
-      email: user.email,
-      role: user.role,
-      schoolId: user.schoolId,
     });
 
     await recordAudit(req, {
@@ -129,7 +127,9 @@ export const register = async (
         role: user.role,
         profile: user.profile,
       },
-      token,
+      // Shown once, for the admin to hand over. No token: the admin has no
+      // business holding a live session for someone else's account.
+      ...(data.password ? {} : { temporaryPassword: password }),
     });
   } catch (error) {
     next(error);
@@ -144,24 +144,26 @@ export const login = async (
   try {
     const data = loginSchema.parse(req.body);
 
-    const user = await prisma.user.findUnique({
-      where: { email: data.email },
-      include: {
-        profile: true,
-        school: true,
-        userTags: { include: { tag: true } },
-      },
-    });
+    const findByEmail = (email: string) =>
+      prisma.user.findUnique({
+        where: { email },
+        omit: { password: false },
+        include: {
+          profile: true,
+          school: true,
+          userTags: { include: { tag: true } },
+        },
+      });
 
-    if (!user || !user.isActive) {
-      throw new AppError('Invalid credentials', 401);
-    }
+    // Phone keyboards capitalise the first letter. Accounts are stored in lower
+    // case; the exact spelling is tried first for older ones that weren't.
+    const user =
+      (await findByEmail(data.email)) ?? (await findByEmail(data.email.toLowerCase()));
 
-    // Verify password
-    const isValid = await comparePassword(data.password, user.password);
+    const isValid = await comparePassword(data.password, user?.password ?? DUMMY_HASH);
 
-    if (!isValid) {
-      throw new AppError('Invalid credentials', 401);
+    if (!user || !isValid || !user.isActive || !user.school.isActive) {
+      throw new AppError('Invalid email or password', 401);
     }
 
     // Update last login
@@ -269,14 +271,18 @@ export const changePassword = async (
     const data = changePasswordSchema.parse(req.body);
     const userId = req.user!.id;
 
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      omit: { password: false },
+    });
     if (!user) {
       throw new AppError('User not found', 404);
     }
 
     const isValid = await comparePassword(data.currentPassword, user.password);
     if (!isValid) {
-      throw new AppError('Current password is incorrect', 401);
+      // 400, not 401: the session is fine, and clients sign out on a 401.
+      throw new AppError('Current password is incorrect', 400);
     }
 
     if (data.currentPassword === data.newPassword) {
@@ -300,6 +306,10 @@ export const changePassword = async (
     });
 
     // The caller's current token is now invalid, so they need a fresh login.
+    // Sessions from the second of the change are refused too (see
+    // auth.middleware), so answer once it is over: otherwise signing in straight
+    // away would fail.
+    await new Promise((resolve) => setTimeout(resolve, 1000 - (Date.now() % 1000)));
     res.json({
       message: 'Password changed. Please sign in again with your new password.',
       reauthenticate: true,

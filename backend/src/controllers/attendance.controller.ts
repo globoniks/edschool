@@ -1,29 +1,106 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { appUrl, APP_ROUTES } from '../utils/appUrl.js';
-import { canTeacherAccessClass, getTeacherAccessibleClasses, getParentAccessibleStudents } from '../utils/permissions.js';
+import { AttendanceStatus, type Prisma } from '@prisma/client';
+import { assertInSchool, studentScope, taughtClassIds } from '../utils/accessScope.js';
+import { monthRange, queryDateRange, queryString, zDay, zOptionalDate, zText } from '../utils/validation.js';
 import { sendPushToUsers } from '../utils/pushNotification.js';
 
-const markAttendanceSchema = z.object({
+const mark = {
   studentId: z.string(),
-  classId: z.string(),
-  date: z.string().transform((str) => new Date(str)),
-  status: z.enum(['PRESENT', 'ABSENT', 'LATE', 'EXCUSED']),
-  remarks: z.string().optional(),
-});
+  status: z.nativeEnum(AttendanceStatus),
+  remarks: zText,
+};
+
+const markAttendanceSchema = z.object({ classId: z.string(), date: zDay, ...mark });
 
 const bulkAttendanceSchema = z.object({
   classId: z.string(),
-  date: z.string().transform((str) => new Date(str)),
-  attendances: z.array(z.object({
-    studentId: z.string(),
-    status: z.enum(['PRESENT', 'ABSENT', 'LATE', 'EXCUSED']),
-    remarks: z.string().optional(),
-  })),
+  date: zDay,
+  attendances: z.array(z.object(mark)).min(1).max(500),
 });
+
+const teacherAttendanceSchema = z.object({
+  teacherId: z.string(),
+  date: zDay,
+  status: z.nativeEnum(AttendanceStatus),
+  checkIn: zOptionalDate,
+  checkOut: zOptionalDate,
+  remarks: zText,
+});
+
+/** Saves a day's marks for one class, and tells parents about newly recorded absences. */
+async function saveAttendance(
+  req: AuthRequest,
+  { classId, date, attendances }: z.infer<typeof bulkAttendanceSchema>
+) {
+  const { schoolId, role, id: markedBy } = req.user!;
+
+  await assertInSchool(schoolId, { classId });
+  if (role === 'TEACHER' && !(await taughtClassIds(req)).includes(classId)) {
+    throw new AppError('You do not have access to this class', 403);
+  }
+  // Tomorrow in UTC is already today for schools east of Greenwich.
+  if (date.getTime() > Date.now() + 24 * 60 * 60 * 1000) {
+    throw new AppError('Attendance cannot be marked for a future date', 400);
+  }
+
+  const studentIds = [...new Set(attendances.map((a) => a.studentId))];
+  const inClass = await prisma.student.count({
+    where: { id: { in: studentIds }, classId, schoolId },
+  });
+  if (inClass !== studentIds.length) {
+    throw new AppError('Some of these students are not in this class', 400);
+  }
+
+  const before = await prisma.attendance.findMany({
+    where: { studentId: { in: studentIds }, date },
+    select: { studentId: true, status: true },
+  });
+  const alreadyAbsent = new Set(before.filter((b) => b.status === 'ABSENT').map((b) => b.studentId));
+
+  // One transaction: a class is saved whole or not at all. Upsert, because the
+  // page auto-saves and two saves can overlap.
+  const saved = await prisma.$transaction(
+    attendances.map(({ studentId, status, remarks }) =>
+      prisma.attendance.upsert({
+        where: { studentId_date: { studentId, date } },
+        create: { schoolId, classId, date, studentId, status, remarks, markedBy },
+        update: { classId, status, remarks, markedBy },
+      })
+    )
+  );
+
+  // Only on the change to ABSENT, or every re-save would alert parents again.
+  const newlyAbsent = attendances
+    .filter((a) => a.status === 'ABSENT' && !alreadyAbsent.has(a.studentId))
+    .map((a) => a.studentId);
+  if (newlyAbsent.length > 0) notifyAbsence(newlyAbsent, date);
+
+  return saved;
+}
+
+/** Best effort: a failed notification must not fail the register. */
+async function notifyAbsence(studentIds: string[], date: Date) {
+  try {
+    const links = await prisma.parentStudent.findMany({
+      where: { studentId: { in: studentIds } },
+      select: { parent: { select: { userId: true } } },
+    });
+    const userIds = links.map((l) => l.parent.userId).filter((id): id is string => id !== null);
+    const day = date.toLocaleDateString('en-IN', { timeZone: 'UTC', dateStyle: 'medium' });
+    await sendPushToUsers([...new Set(userIds)], {
+      title: 'Absence Recorded',
+      body: `Your child was marked absent on ${day}.`,
+      url: appUrl(APP_ROUTES.parentAlerts),
+    });
+  } catch (error) {
+    console.error('[attendance] absence notification failed', error);
+  }
+}
 
 export const markAttendance = async (
   req: AuthRequest,
@@ -31,61 +108,9 @@ export const markAttendance = async (
   next: NextFunction
 ) => {
   try {
-    const data = markAttendanceSchema.parse(req.body);
-    const schoolId = req.user!.schoolId;
-    const markedBy = req.user!.id;
-
-    // Verify teacher has access to this class
-    if (req.user!.role === 'TEACHER') {
-      const teacher = await prisma.teacher.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (teacher) {
-        const hasAccess = await canTeacherAccessClass(teacher.id, data.classId);
-        if (!hasAccess) {
-          throw new AppError('Teacher does not have access to this class', 403);
-        }
-      }
-    }
-
-    // Check if attendance already exists
-    const existing = await prisma.attendance.findUnique({
-      where: {
-        studentId_date: {
-          studentId: data.studentId,
-          date: data.date,
-        },
-      },
-    });
-
-    if (existing) {
-      // Update existing
-      const attendance = await prisma.attendance.update({
-        where: { id: existing.id },
-        data: {
-          ...data,
-          markedBy,
-        },
-      });
-
-      return res.json(attendance);
-    }
-
-    // Create new
-    const attendance = await prisma.attendance.create({
-      data: {
-        ...data,
-        schoolId,
-        markedBy,
-      },
-      include: {
-        student: true,
-        class: true,
-      },
-    });
-
-    res.status(201).json(attendance);
+    const { classId, date, ...one } = markAttendanceSchema.parse(req.body);
+    const [saved] = await saveAttendance(req, { classId, date, attendances: [one] });
+    res.status(201).json(saved);
   } catch (error) {
     next(error);
   }
@@ -97,70 +122,24 @@ export const markBulkAttendance = async (
   next: NextFunction
 ) => {
   try {
-    const data = bulkAttendanceSchema.parse(req.body);
-    const schoolId = req.user!.schoolId;
-    const markedBy = req.user!.id;
-
-    const results = await Promise.all(
-      data.attendances.map(async (att) => {
-        const existing = await prisma.attendance.findUnique({
-          where: {
-            studentId_date: {
-              studentId: att.studentId,
-              date: data.date,
-            },
-          },
-        });
-
-        if (existing) {
-          return prisma.attendance.update({
-            where: { id: existing.id },
-            data: {
-              status: att.status,
-              remarks: att.remarks,
-              markedBy,
-            },
-          });
-        }
-
-        return prisma.attendance.create({
-          data: {
-            studentId: att.studentId,
-            classId: data.classId,
-            date: data.date,
-            status: att.status,
-            remarks: att.remarks,
-            schoolId,
-            markedBy,
-          },
-        });
-      })
-    );
-
-    // Fire-and-forget push to parents of students marked absent
-    try {
-      const absentStudentIds = data.attendances.filter((a) => a.status === 'ABSENT').map((a) => a.studentId);
-      if (absentStudentIds.length > 0) {
-        const parents = await prisma.parentStudent.findMany({
-          where: { studentId: { in: absentStudentIds } },
-          include: { parent: { select: { userId: true } } },
-        });
-        const userIds = parents.map((p) => p.parent.userId).filter((id): id is string => id != null);
-        if (userIds.length > 0) {
-          const dateStr = data.date.toLocaleDateString();
-          sendPushToUsers(
-            [...new Set(userIds)],
-            { title: 'Absence Recorded', body: `Your child was marked absent on ${dateStr}.`, url: appUrl(APP_ROUTES.parentAlerts) }
-          );
-        }
-      }
-    } catch (_) {}
-
-    res.status(201).json({ attendances: results });
+    const attendances = await saveAttendance(req, bulkAttendanceSchema.parse(req.body));
+    res.status(201).json({ attendances });
   } catch (error) {
     next(error);
   }
 };
+
+/** Attendance the caller may see, narrowed by the studentId and classId filters. */
+async function attendanceWhere(req: AuthRequest): Promise<Prisma.AttendanceWhereInput> {
+  const studentId = queryString(req.query.studentId);
+  const classId = queryString(req.query.classId);
+  return {
+    schoolId: req.user!.schoolId,
+    student: await studentScope(req),
+    ...(studentId && { studentId }),
+    ...(classId && { classId }),
+  };
+}
 
 export const getAttendance = async (
   req: AuthRequest,
@@ -168,48 +147,10 @@ export const getAttendance = async (
   next: NextFunction
 ) => {
   try {
-    const { studentId, classId, startDate, endDate } = req.query;
-    const schoolId = req.user!.schoolId;
-
-    const where: any = { schoolId };
-
-    // Students can only see their own attendance
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id, schoolId },
-        select: { id: true },
-      });
-      if (!me) {
-        throw new AppError('Student not found', 404);
-      }
-      where.studentId = me.id;
-    }
-    // Parents can only see their children's attendance
-    else if (req.user!.role === 'PARENT') {
-      const parent = await prisma.parent.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (parent) {
-        const accessibleStudentIds = await getParentAccessibleStudents(parent.id);
-        where.studentId = { in: accessibleStudentIds };
-      } else {
-        where.studentId = { in: [] }; // No access
-      }
-    } else if (studentId) {
-      where.studentId = studentId as string;
-    }
-
-    if (classId) {
-      where.classId = classId as string;
-    }
-
-    if (startDate && endDate) {
-      where.date = {
-        gte: new Date(startDate as string),
-        lte: new Date(endDate as string),
-      };
-    }
+    // `date` is one day; startDate/endDate are a range.
+    const day = req.query.date;
+    const date = queryDateRange(day ?? req.query.startDate, day ?? req.query.endDate);
+    const where = { ...(await attendanceWhere(req)), ...(date && { date }) };
 
     const MAX_ATTENDANCE_LIST = 5000;
     const attendances = await prisma.attendance.findMany({
@@ -242,58 +183,10 @@ export const getAttendanceStats = async (
   next: NextFunction
 ) => {
   try {
-    const { studentId, classId, month, year } = req.query;
-    const schoolId = req.user!.schoolId;
-
-    const startDate = new Date(
-      Number(year) || new Date().getFullYear(),
-      (Number(month) || new Date().getMonth() + 1) - 1,
-      1
-    );
-    const endDate = new Date(
-      Number(year) || new Date().getFullYear(),
-      Number(month) || new Date().getMonth() + 1,
-      0
-    );
-
-    const where: any = {
-      schoolId,
-      date: {
-        gte: startDate,
-        lte: endDate,
-      },
+    const where = {
+      ...(await attendanceWhere(req)),
+      date: monthRange(req.query.month, req.query.year),
     };
-
-    // Students can only see their own stats
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id, schoolId },
-        select: { id: true },
-      });
-      if (!me) {
-        throw new AppError('Student not found', 404);
-      }
-      where.studentId = me.id;
-    }
-    // Parents can only see their children's stats
-    else if (req.user!.role === 'PARENT') {
-      const parent = await prisma.parent.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (parent) {
-        const accessibleStudentIds = await getParentAccessibleStudents(parent.id);
-        where.studentId = { in: accessibleStudentIds };
-      } else {
-        where.studentId = { in: [] }; // No access
-      }
-    } else if (studentId) {
-      where.studentId = studentId as string;
-    }
-
-    if (classId) {
-      where.classId = classId as string;
-    }
 
     // Aggregate in DB for 5k scale (avoid loading all rows)
     const grouped = await prisma.attendance.groupBy({
@@ -331,8 +224,7 @@ export const markTeacherAttendance = async (
 ) => {
   try {
     const schoolId = req.user!.schoolId;
-    const { teacherId, date, status, checkIn, checkOut, remarks } = req.body;
-    const dateObj = new Date(date);
+    const { teacherId, date, ...details } = teacherAttendanceSchema.parse(req.body);
 
     const teacher = await prisma.teacher.findFirst({
       where: { id: teacherId, schoolId },
@@ -341,41 +233,11 @@ export const markTeacherAttendance = async (
       throw new AppError('Teacher not found', 404);
     }
 
-    const existing = await prisma.teacherAttendance.findUnique({
-      where: {
-        teacherId_date: {
-          teacherId,
-          date: dateObj,
-        },
-      },
-    });
-
-    if (existing) {
-      const attendance = await prisma.teacherAttendance.update({
-        where: { id: existing.id },
-        data: {
-          status,
-          checkIn: checkIn ? new Date(checkIn) : null,
-          checkOut: checkOut ? new Date(checkOut) : null,
-          remarks,
-        },
-      });
-
-      return res.json(attendance);
-    }
-
-    const attendance = await prisma.teacherAttendance.create({
-      data: {
-        teacherId,
-        date: dateObj,
-        status,
-        checkIn: checkIn ? new Date(checkIn) : null,
-        checkOut: checkOut ? new Date(checkOut) : null,
-        remarks,
-      },
-      include: {
-        teacher: true,
-      },
+    const attendance = await prisma.teacherAttendance.upsert({
+      where: { teacherId_date: { teacherId, date } },
+      create: { teacherId, date, ...details },
+      update: details,
+      include: { teacher: true },
     });
 
     res.status(201).json(attendance);
@@ -411,12 +273,8 @@ export const getTeacherAttendance = async (
       where.teacherId = teacherId as string;
     }
 
-    if (startDate && endDate) {
-      where.date = {
-        gte: new Date(startDate as string),
-        lte: new Date(endDate as string),
-      };
-    }
+    const range = queryDateRange(startDate, endDate);
+    if (range) where.date = range;
 
     const list = await prisma.teacherAttendance.findMany({
       where,
@@ -440,20 +298,9 @@ export const getTeacherAttendanceStats = async (
     const schoolId = req.user!.schoolId;
     const { teacherId, month, year } = req.query;
 
-    const startDate = new Date(
-      Number(year) || new Date().getFullYear(),
-      (Number(month) || new Date().getMonth() + 1) - 1,
-      1
-    );
-    const endDate = new Date(
-      Number(year) || new Date().getFullYear(),
-      Number(month) || new Date().getMonth() + 1,
-      0
-    );
-
     const where: any = {
       teacher: { schoolId },
-      date: { gte: startDate, lte: endDate },
+      date: monthRange(month, year),
     };
 
     if (req.user!.role === 'TEACHER') {

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 import api from '../lib/api';
 import { Plus, X, BookOpen } from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
@@ -9,17 +10,21 @@ import LoadingSpinner from '../components/LoadingSpinner';
 import FileUpload from '../components/FileUpload';
 import { FormField, Input, Select, Textarea } from '../components/FormField';
 import EmptyState from '../components/EmptyState';
+import { formatDay, todayISO } from '../utils/dates';
+import { assetUrl } from '../lib/platform';
 
 export default function Homework() {
   const { canCreateHomework, canViewHomeworkSubmissions } = usePermissions();
-  const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [searchParams] = useSearchParams();
+  const linkedClassId = searchParams.get('classId') ?? '';
+  const [isCreateModalOpen, setIsCreateModalOpen] = useState(!!linkedClassId && canCreateHomework());
   const [selectedHomework, setSelectedHomework] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const { showSuccess, showError } = useToast();
   const canViewSubmissions = canViewHomeworkSubmissions();
 
   const [formData, setFormData] = useState({
-    classId: '',
+    classId: linkedClassId,
     subjectId: '',
     title: '',
     description: '',
@@ -64,8 +69,20 @@ export default function Homework() {
       showSuccess('Homework created successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create homework');
+      showError(error?.message || 'Failed to create homework');
     },
+  });
+
+  const [marking, setMarking] = useState<Record<string, { marks: string; remarks: string }>>({});
+  const evaluateMutation = useMutation({
+    mutationFn: ({ id, ...body }: { id: string; status: string; marks?: number | null; remarks?: string }) =>
+      api.patch(`/homework/submissions/${id}`, body),
+    onSuccess: (_res, { id }) => {
+      queryClient.invalidateQueries({ queryKey: ['homework-submissions', selectedHomework] });
+      queryClient.invalidateQueries({ queryKey: ['homeworks'] });
+      setMarking(({ [id]: _done, ...rest }) => rest);
+    },
+    onError: (error: any) => showError(error?.message || 'Failed to save'),
   });
 
   const handleFileUpload = async (files: File[]): Promise<string[]> => {
@@ -130,14 +147,23 @@ export default function Homework() {
                         {homework.subject && ` • ${homework.subject.name}`}
                       </p>
                       <p className="text-sm text-gray-600">
-                        Due: {new Date(homework.dueDate).toLocaleDateString()}
+                        Due: {formatDay(homework.dueDate)}
                       </p>
                       {homework.description && (
-                        <p className="text-sm text-gray-700 mt-2">{homework.description}</p>
+                        <p className="text-sm text-gray-700 mt-2 whitespace-pre-wrap">{homework.description}</p>
+                      )}
+                      {homework.attachments?.length > 0 && (
+                        <p className="text-sm mt-2 flex flex-wrap gap-3">
+                          {homework.attachments.map((url: string, i: number) => (
+                            <a key={url} href={assetUrl(url)} target="_blank" rel="noopener noreferrer" className="text-primary-600 underline">
+                              Attachment {i + 1}
+                            </a>
+                          ))}
+                        </p>
                       )}
                       {canViewSubmissions && (
                         <p className="text-xs text-gray-500 mt-2">
-                          Submissions: {homework._count?.submissions || 0}
+                          Handed in: {homework._count?.submissions || 0}
                         </p>
                       )}
                     </div>
@@ -232,6 +258,7 @@ export default function Homework() {
                 <Input
                   type="date"
                   required
+                  min={todayISO()}
                   value={formData.dueDate}
                   onChange={(e) => setFormData({ ...formData, dueDate: e.target.value })}
                 />
@@ -310,8 +337,8 @@ export default function Homework() {
                           </p>
                           <p className="text-sm text-gray-600">
                             {submission.submittedAt
-                              ? `Submitted: ${new Date(submission.submittedAt).toLocaleDateString()}`
-                              : 'Not submitted'}
+                              ? `Handed in: ${new Date(submission.submittedAt).toLocaleDateString()}`
+                              : 'Not handed in'}
                           </p>
                         </div>
                         <span
@@ -331,7 +358,48 @@ export default function Homework() {
                       {submission.submission && (
                         <p className="text-sm text-gray-700 mb-2">{submission.submission}</p>
                       )}
-                      {submission.marks !== null && (
+                      {canCreateHomework() ? (
+                        <form
+                          className="flex flex-wrap items-end gap-2"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const { marks, remarks } = marking[submission.id] ?? { marks: submission.marks ?? '', remarks: submission.remarks ?? '' };
+                            evaluateMutation.mutate({ id: submission.id, status: 'EVALUATED', marks: marks === '' ? null : Number(marks), remarks });
+                          }}
+                        >
+                          {(['marks', 'remarks'] as const).map((field) => (
+                            <label key={field} className={`text-xs text-gray-600 ${field === 'remarks' ? 'flex-1 min-w-[10rem]' : 'w-24'}`}>
+                              {field === 'marks' ? 'Marks' : 'Remarks'}
+                              <input
+                                className="input text-sm mt-1"
+                                {...(field === 'marks' ? { type: 'number', min: 0, max: 1000, step: 'any' } : { type: 'text' })}
+                                value={marking[submission.id]?.[field] ?? submission[field] ?? ''}
+                                onChange={(e) => {
+                                  const value = e.target.value;
+                                  setMarking((prev) => ({
+                                    ...prev,
+                                    [submission.id]: {
+                                      ...(prev[submission.id] ?? { marks: String(submission.marks ?? ''), remarks: submission.remarks ?? '' }),
+                                      [field]: value,
+                                    },
+                                  }));
+                                }}
+                              />
+                            </label>
+                          ))}
+                          <button type="submit" disabled={evaluateMutation.isPending} className="btn btn-primary text-sm">Save marks</button>
+                          {submission.status !== 'EVALUATED' && (
+                            <button
+                              type="button"
+                              disabled={evaluateMutation.isPending}
+                              onClick={() => evaluateMutation.mutate({ id: submission.id, status: submission.status === 'SUBMITTED' ? 'PENDING' : 'SUBMITTED' })}
+                              className="btn btn-secondary text-sm"
+                            >
+                              {submission.status === 'SUBMITTED' ? 'Undo handed in' : 'Mark handed in'}
+                            </button>
+                          )}
+                        </form>
+                      ) : submission.marks !== null && (
                         <p className="text-sm font-medium">
                           Marks: {submission.marks} {submission.remarks && `- ${submission.remarks}`}
                         </p>

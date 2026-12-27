@@ -14,6 +14,15 @@ interface ImportMetaEnv {
   readonly VITE_BRAND_LOGO_URL?: string;
   /** White-label: PWA theme colour (build-time only). */
   readonly VITE_BRAND_THEME_COLOR?: string;
+  /** The business named in the policies, see src/lib/company.ts. */
+  readonly VITE_COMPANY_LEGAL_NAME?: string;
+  readonly VITE_COMPANY_ADDRESS?: string;
+  readonly VITE_COMPANY_CITY?: string;
+  readonly VITE_COMPANY_GSTIN?: string;
+  readonly VITE_COMPANY_PHONE?: string;
+  readonly VITE_COMPANY_EMAIL?: string;
+  readonly VITE_GRIEVANCE_OFFICER?: string;
+  readonly VITE_HOSTING?: string;
 }
 
 interface ImportMeta {

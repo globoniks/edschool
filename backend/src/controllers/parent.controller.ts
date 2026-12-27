@@ -1,57 +1,98 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
+import type { Prisma } from '@prisma/client';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
+import { assertInSchool } from '../utils/accessScope.js';
+import { createLogin } from '../utils/account.js';
+import { recordAudit } from '../utils/auditLog.js';
+import { ensureSubmissions, subjectNames } from '../utils/homeworkSubmissions.js';
+import { daysUntil, schoolNow } from '../utils/schoolTime.js';
+import { zOptionalEmail, zText } from '../utils/validation.js';
 
 const createParentSchema = z.object({
-  firstName: z.string(),
-  lastName: z.string(),
-  phone: z.string(),
-  email: z.string().email().optional(),
-  occupation: z.string().optional(),
-  address: z.string().optional(),
-  userId: z.string().optional(),
+  studentId: z.string().min(1),
+  firstName: z.string().trim().min(1),
+  lastName: z.string().trim().min(1),
+  phone: z.string().trim().min(5).max(20),
+  email: zOptionalEmail,
+  occupation: zText,
+  address: zText,
+  relationship: zText,
+  isPrimary: z.boolean().optional(),
+  /** Also create a login for the parent, using their email address. */
+  createLogin: z.boolean().optional(),
 });
 
+const linkSchema = z.object({
+  parentId: z.string().min(1),
+  studentId: z.string().min(1),
+  relationship: zText,
+  isPrimary: z.boolean().optional(),
+});
+
+/** Older rows may have no school of their own; those belong to the school of their login or children. */
+const parentInSchool = (schoolId: string): Prisma.ParentWhereInput => ({
+  OR: [{ schoolId }, { user: { schoolId } }, { students: { some: { student: { schoolId } } } }],
+});
+
+/**
+ * POST /api/parents - add a parent to a student, optionally with a login.
+ *
+ * A phone number identifies one parent, so using the number of someone already
+ * at this school links that same parent to the new child instead of failing.
+ */
 export const createParent = async (
-  req: Request,
+  req: AuthRequest,
   res: Response,
   next: NextFunction
 ) => {
   try {
-    const data = createParentSchema.parse(req.body);
+    const { studentId, relationship, isPrimary, createLogin: wantsLogin, ...data } = createParentSchema.parse(req.body);
+    const schoolId = req.user!.schoolId;
+    await assertInSchool(schoolId, { studentId });
 
-    // Check if phone exists
-    const existing = await prisma.parent.findUnique({
-      where: { phone: data.phone },
+    const existing = await prisma.parent.findFirst({ where: { AND: [{ phone: data.phone }, parentInSchool(schoolId)] } });
+
+    const { parent, credentials } = await prisma.$transaction(async (tx) => {
+      const row = existing ?? (await tx.parent.create({ data: { ...data, schoolId } }));
+      await tx.parentStudent.upsert({
+        where: { parentId_studentId: { parentId: row.id, studentId } },
+        create: { parentId: row.id, studentId, relationship: relationship || 'Parent', isPrimary: isPrimary ?? false },
+        update: { ...(relationship && { relationship }), ...(isPrimary !== undefined && { isPrimary }) },
+      });
+
+      let credentials: { loginEmail: string; temporaryPassword: string } | null = null;
+      if (wantsLogin && !row.userId) {
+        const email = data.email || row.email;
+        if (!email) throw new AppError('An email address is needed to create a login', 400);
+        const { userId, ...made } = await createLogin(tx, {
+          email, role: 'PARENT', schoolId, firstName: row.firstName, lastName: row.lastName, phone: row.phone,
+        });
+        await tx.parent.update({ where: { id: row.id }, data: { userId, email } });
+        credentials = made;
+      }
+
+      const parent = await tx.parent.findUniqueOrThrow({
+        where: { id: row.id },
+        include: {
+          user: { select: { id: true, email: true, isActive: true } },
+          students: { where: { student: { schoolId } }, include: { student: { include: { class: true } } } },
+        },
+      });
+      return { parent, credentials };
     });
 
-    if (existing) {
-      throw new AppError('Phone number already exists', 400);
-    }
-
-    const parent = await prisma.parent.create({
-      data,
-      include: {
-        user: {
-          include: {
-            profile: true,
-          },
-        },
-        students: {
-          include: {
-            student: {
-              include: {
-                class: true,
-              },
-            },
-          },
-        },
-      },
+    await recordAudit(req, {
+      action: existing ? 'parent.linked' : 'parent.created',
+      entity: 'Parent',
+      entityId: parent.id,
+      summary: `${existing ? 'Linked' : 'Added'} parent ${parent.firstName} ${parent.lastName}`,
+      metadata: { studentId, loginCreated: credentials !== null },
     });
 
-    res.status(201).json(parent);
+    res.status(existing ? 200 : 201).json({ ...parent, alreadyExisted: !!existing, ...credentials });
   } catch (error) {
     next(error);
   }
@@ -122,25 +163,39 @@ export const getParent = async (
   }
 };
 
+/** Loads the parent and student of a link after checking both are the caller's. */
+async function requireLinkable(req: AuthRequest, parentId: string, studentId: string) {
+  const schoolId = req.user!.schoolId;
+  const parent = await prisma.parent.findFirst({
+    where: { AND: [{ id: parentId }, parentInSchool(schoolId)] },
+  });
+  if (!parent) throw new AppError('Parent not found', 404);
+  await assertInSchool(schoolId, { studentId });
+  return parent;
+}
+
 export const linkStudentToParent = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction
 ) => {
   try {
-    const { parentId, studentId, relationship, isPrimary } = req.body;
+    const { parentId, studentId, relationship, isPrimary } = linkSchema.parse(req.body);
+    const parent = await requireLinkable(req, parentId, studentId);
 
-    const link = await prisma.parentStudent.create({
-      data: {
-        parentId,
-        studentId,
-        relationship: relationship || 'Parent',
-        isPrimary: isPrimary || false,
-      },
-      include: {
-        parent: true,
-        student: true,
-      },
+    const link = await prisma.parentStudent.upsert({
+      where: { parentId_studentId: { parentId, studentId } },
+      create: { parentId, studentId, relationship: relationship || 'Parent', isPrimary: isPrimary ?? false },
+      update: { ...(relationship && { relationship }), ...(isPrimary !== undefined && { isPrimary }) },
+      include: { parent: true, student: true },
+    });
+
+    await recordAudit(req, {
+      action: 'parent.linked',
+      entity: 'Parent',
+      entityId: parentId,
+      summary: `Linked parent ${parent.firstName} ${parent.lastName} to a student`,
+      metadata: { studentId },
     });
 
     res.status(201).json(link);
@@ -149,6 +204,38 @@ export const linkStudentToParent = async (
   }
 };
 
+/** DELETE /api/parents/link-student - undo a link, so the parent stops seeing that child. */
+export const unlinkStudentFromParent = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { parentId, studentId } = linkSchema.parse(req.body);
+    const parent = await requireLinkable(req, parentId, studentId);
+    await prisma.parentStudent.deleteMany({ where: { parentId, studentId } });
+    await recordAudit(req, {
+      action: 'parent.unlinked',
+      entity: 'Parent',
+      entityId: parentId,
+      summary: `Unlinked parent ${parent.firstName} ${parent.lastName} from a student`,
+      metadata: { studentId },
+    });
+    res.status(204).send();
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** The signed-in parent's children, with a homework row for everything set for their class. */
+async function childrenWithHomework(userId: string): Promise<void> {
+  const students = await prisma.student.findMany({
+    where: { parents: { some: { parent: { userId } } } },
+    select: { id: true, classId: true, createdAt: true },
+  });
+  await ensureSubmissions(students);
+}
+
 export const getParentDashboard = async (
   req: AuthRequest,
   res: Response,
@@ -156,6 +243,10 @@ export const getParentDashboard = async (
 ) => {
   try {
     const userId = req.user!.id;
+    const { today } = schoolNow();
+    const monthStart = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1));
+    const weekAgo = new Date(today.getTime() - 6 * 86_400_000);
+    await childrenWithHomework(userId);
 
     const parent = await prisma.parent.findFirst({
       where: { userId },
@@ -166,11 +257,8 @@ export const getParentDashboard = async (
               include: {
                 class: true,
                 attendances: {
-                  where: {
-                    date: {
-                      gte: new Date(new Date().getFullYear(), new Date().getMonth(), 1), // Start of current month
-                    },
-                  },
+                  // The month's percentage, plus a last-7-days strip that can reach into the previous month.
+                  where: { date: { gte: monthStart < weekAgo ? monthStart : weekAgo } },
                   orderBy: { date: 'desc' },
                 },
                 examMarks: {
@@ -225,6 +313,10 @@ export const getParentDashboard = async (
       throw new AppError('Access denied: No children linked to your account. Please contact the school administrator.', 403);
     }
 
+    const subjects = await subjectNames(
+      parent.students.flatMap((ps) => ps.student.homeworkSubmissions.map((s) => s.homework.subjectId))
+    );
+
     // Calculate attendance statistics for each child
     const childrenData = parent.students
       .filter((ps) => ps.student !== null) // Filter out any null students
@@ -236,34 +328,22 @@ export const getParentDashboard = async (
             return null;
           }
           const attendances = student.attendances || [];
-      const currentMonth = new Date().getMonth();
-      const currentYear = new Date().getFullYear();
-      
-      const monthAttendances = attendances.filter((att) => {
-        const attDate = new Date(att.date);
-        return attDate.getMonth() === currentMonth && attDate.getFullYear() === currentYear;
-      });
+      const monthAttendances = attendances.filter((att) => att.date >= monthStart);
 
-      const presentCount = monthAttendances.filter((att) => att.status === 'PRESENT').length;
+      const presentCount = monthAttendances.filter((att) => att.status === 'PRESENT' || att.status === 'LATE').length;
       const totalCount = monthAttendances.length;
       const attendancePercentage = totalCount > 0 ? (presentCount / totalCount) * 100 : 0;
 
       // Get recent attendance (last 7 days)
       const recentAttendances = attendances
-        .filter((att) => {
-          const attDate = new Date(att.date);
-          const daysDiff = Math.floor((Date.now() - attDate.getTime()) / (1000 * 60 * 60 * 24));
-          return daysDiff <= 7;
-        })
+        .filter((att) => att.date >= weekAgo)
         .slice(0, 7)
         .reverse();
 
       // Count pending fees
       const pendingFees = student.feePayments || [];
       const totalPending = pendingFees.reduce((sum, fee) => {
-        if (fee.status === 'PAID') return sum;
-        const remaining = fee.finalAmount - (fee.amount || 0);
-        return sum + Math.max(0, remaining);
+        return sum + Math.max(0, fee.finalAmount - fee.amountPaid);
       }, 0);
 
       // Get upcoming homework - filter for active homework with due date in future
@@ -271,11 +351,9 @@ export const getParentDashboard = async (
         .filter((sub) => {
           const homework = sub.homework;
           if (!homework) return false;
-          const dueDate = new Date(homework.dueDate);
-          const now = new Date();
           return (
             homework.status === 'ACTIVE' &&
-            dueDate >= now &&
+            daysUntil(homework.dueDate) >= 0 &&
             sub.status !== 'SUBMITTED' &&
             sub.status !== 'EVALUATED'
           );
@@ -310,7 +388,7 @@ export const getParentDashboard = async (
           pendingCount: pendingFees.length,
           totalPending,
           dues: pendingFees.map((fee) => {
-            const paid = fee.status === 'PAID' ? fee.finalAmount : (fee.amount || 0);
+            const paid = fee.amountPaid;
             const due = fee.finalAmount - paid;
             return {
               id: fee.id,
@@ -340,7 +418,7 @@ export const getParentDashboard = async (
           upcoming: upcomingHomework.map((sub) => ({
             id: sub.homework.id,
             title: sub.homework.title,
-            subject: sub.homework.subjectId || 'General', // subjectId is a string field, not a relation
+            subject: subjects.get(sub.homework.subjectId ?? '') ?? 'General',
             dueDate: sub.homework.dueDate,
             status: sub.status,
             submitted: sub.status === 'SUBMITTED' || sub.status === 'EVALUATED',
@@ -378,6 +456,7 @@ export const getParentHomework = async (
   try {
     const userId = req.user!.id;
     const { studentId } = req.query;
+    await childrenWithHomework(userId);
 
     const parent = await prisma.parent.findFirst({
       where: { userId },
@@ -414,6 +493,10 @@ export const getParentHomework = async (
       throw new AppError('Parent not found', 404);
     }
 
+    const subjects = await subjectNames(
+      parent.students.flatMap((ps) => ps.student.homeworkSubmissions.map((s) => s.homework.subjectId))
+    );
+
     // Get all homework submissions for all children or specific child
     const allHomework: any[] = [];
     
@@ -434,6 +517,7 @@ export const getParentHomework = async (
           title: homework.title,
           description: homework.description,
           subjectId: homework.subjectId,
+          subject: subjects.get(homework.subjectId ?? '') ?? 'General',
           dueDate: homework.dueDate,
           createdAt: homework.createdAt,
           status: sub.status,

@@ -6,12 +6,15 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import LoadingSpinner from './components/LoadingSpinner';
 import Layout from './components/Layout';
 import ProtectedRoute from './components/ProtectedRoute';
-import AIAssistant from './components/AIAssistant';
 import PWAInstallPrompt from './components/PWAInstallPrompt';
+import NativeAppBridge from './components/NativeAppBridge';
+import { isNativeApp } from './lib/platform';
 import { useBrand } from './hooks/useBrand';
+import { POLICY_LINKS } from './content/policyLinks';
 
 // Lazy load pages for code splitting
 const Landing = lazy(() => import('./pages/Landing'));
+const PolicyPage = lazy(() => import('./pages/PolicyPage'));
 const Login = lazy(() => import('./pages/Login'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const Students = lazy(() => import('./pages/Students'));
@@ -38,6 +41,15 @@ const NotFound = lazy(() => import('./pages/NotFound'));
 const ChangePassword = lazy(() => import('./pages/ChangePassword'));
 const AuditLogs = lazy(() => import('./pages/AuditLogs'));
 const SchoolSettings = lazy(() => import('./pages/SchoolSettings'));
+const Admissions = lazy(() => import('./pages/Admissions'));
+const Certificates = lazy(() => import('./pages/Certificates'));
+const Substitutions = lazy(() => import('./pages/Substitutions'));
+const Library = lazy(() => import('./pages/Library'));
+const FrontDesk = lazy(() => import('./pages/FrontDesk'));
+const FeeReminders = lazy(() => import('./pages/FeeReminders'));
+const OnlinePayments = lazy(() => import('./pages/OnlinePayments'));
+const Billing = lazy(() => import('./pages/Billing'));
+const Platform = lazy(() => import('./pages/Platform'));
 
 // Parent-specific pages
 const ParentAttendance = lazy(() => import('./pages/parent/Attendance'));
@@ -89,8 +101,10 @@ function AppRoutes() {
       <Routes>
         <Route
           path="/"
-          element={token ? <Navigate to={getLandingRoute(user ?? undefined)} replace /> : <Landing />}
+          element={token ? <Navigate to={getLandingRoute(user ?? undefined)} replace /> : isNativeApp ? <Navigate to="/login" replace /> : <Landing />}
         />
+        {/* Open to everyone, signed in or not. The apps link to these from the login page. */}
+        {POLICY_LINKS.map(({ to }) => <Route key={to} path={to} element={<PolicyPage />} />)}
         <Route path="/login" element={token ? <Navigate to={getLandingRoute(user ?? undefined)} replace /> : <Login />} />
         <Route
           path="/change-password"
@@ -133,6 +147,15 @@ function AppRoutes() {
           <Route path="audit-logs" element={<AuditLogs />} />
           <Route path="school-settings" element={<SchoolSettings />} />
           <Route path="leave" element={<Leave />} />
+          <Route path="admissions" element={<Admissions />} />
+          <Route path="certificates" element={<Certificates />} />
+          <Route path="substitutions" element={<Substitutions />} />
+          <Route path="library" element={<Library />} />
+          <Route path="front-desk" element={<FrontDesk />} />
+          <Route path="fee-reminders" element={<FeeReminders />} />
+          <Route path="online-payments" element={<OnlinePayments />} />
+          <Route path="billing" element={<Billing />} />
+          <Route path="platform" element={<Platform />} />
 
           {/* Parent-specific routes */}
           <Route path="parent/attendance" element={<ParentAttendance />} />
@@ -183,11 +206,12 @@ function App() {
           v7_relativeSplatPath: true,
         }}
       >
+        {/* Outside the boundary: it also clears the splash screen, which must happen even if a page fails. */}
+        <NativeAppBridge />
         <ErrorBoundary>
           <BrandTitle />
           <AppRoutes />
-          <AIAssistant position="bottom-right" />
-          <PWAInstallPrompt />
+          {!isNativeApp && <PWAInstallPrompt />}
         </ErrorBoundary>
       </BrowserRouter>
     </ToastProvider>

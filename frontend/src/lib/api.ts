@@ -1,12 +1,7 @@
 import axios from 'axios';
 import { useAuthStore } from '../store/authStore';
 import { parseError, logError } from '../utils/errorHandler';
-
-// Use environment variable for API URL, fallback to relative path
-// In development: uses '/api' (proxied by Vite to localhost:3001)
-// In production, if using root domain: use '/api'
-// If using separate domain/IP: set VITE_API_URL="http://your-ip:3001/api"
-const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
+import { API_BASE_URL } from './platform';
 
 const api = axios.create({
   baseURL: API_BASE_URL,
@@ -28,14 +23,19 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    // Handle authentication errors
-    if (error.response?.status === 401) {
-      useAuthStore.getState().logout();
-      window.location.href = '/login';
-      return Promise.reject(error);
+    // The session ended: sign out here, and the route guard shows the login page.
+    // A wrong password on the login form is also a 401 but is not a session, and a
+    // late reply to a request from an earlier session must not end the current one.
+    const { token, logout } = useAuthStore.getState();
+    if (
+      error.response?.status === 401 &&
+      token &&
+      error.config?.headers?.Authorization === `Bearer ${token}`
+    ) {
+      logout();
     }
-    
-    // Parse and enhance error message using global error handler
+
+        // Parse and enhance error message using global error handler
     const parsedError = parseError(error);
     error.message = parsedError.message;
     error.code = parsedError.code;

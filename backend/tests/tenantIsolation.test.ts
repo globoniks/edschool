@@ -4,6 +4,8 @@ const findManySchool = vi.fn();
 const findUniqueSchool = vi.fn();
 const updateSchool = vi.fn();
 
+vi.mock('../src/utils/auditLog.js', () => ({ recordAudit: vi.fn() }));
+
 vi.mock('../src/lib/prisma.js', () => ({
   prisma: {
     school: {

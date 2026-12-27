@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 import api from '../lib/api';
 import { Check, X, Clock, UserCheck, Save, CheckCircle2 } from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
@@ -7,6 +8,7 @@ import { usePermissions } from '../hooks/usePermissions';
 import { useToast } from '../components/ToastProvider';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { clsx } from 'clsx';
+import { formatDay, todayISO } from '../utils/dates';
 
 type AttendanceStatus = 'PRESENT' | 'ABSENT' | 'LATE' | 'EXCUSED';
 
@@ -30,45 +32,35 @@ interface AttendanceRecord {
   remarks?: string;
 }
 
-// Debounce hook for auto-save
-function useDebounce<T>(value: T, delay: number): T {
-  const [debouncedValue, setDebouncedValue] = useState<T>(value);
-
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      setDebouncedValue(value);
-    }, delay);
-
-    return () => {
-      clearTimeout(handler);
-    };
-  }, [value, delay]);
-
-  return debouncedValue;
-}
+const STATUS_BUTTONS: { value: AttendanceStatus; label: string; Icon: typeof Check; active: string }[] = [
+  { value: 'PRESENT', label: 'Present', Icon: Check, active: 'bg-green-700 text-white border-green-700' },
+  { value: 'ABSENT', label: 'Absent', Icon: X, active: 'bg-red-600 text-white border-red-600' },
+  { value: 'LATE', label: 'Late', Icon: Clock, active: 'bg-yellow-100 text-yellow-900 border-yellow-500' },
+  { value: 'EXCUSED', label: 'Excused', Icon: UserCheck, active: 'bg-blue-100 text-blue-900 border-blue-500' },
+];
 
 export default function Attendance() {
   const { user } = useAuthStore();
   const { showSuccess, showError } = useToast();
-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
-  const [classId, setClassId] = useState('');
+  const [date, setDate] = useState(() => todayISO());
+  const [searchParams] = useSearchParams();
+  const [classId, setClassId] = useState(searchParams.get('classId') ?? '');
   const [attendanceStatuses, setAttendanceStatuses] = useState<Record<string, AttendanceStatus>>({});
   const [lastSaved, setLastSaved] = useState<Record<string, AttendanceStatus>>({});
   const [isSaving, setIsSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const queryClient = useQueryClient();
   const { canMarkAttendance, canManageHR } = usePermissions();
-  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [attendanceTab, setAttendanceTab] = useState<'students' | 'staff'>('students');
   const showStaffAttendance = user?.role === 'TEACHER' || canManageHR();
 
-  const [staffDate, setStaffDate] = useState(new Date().toISOString().split('T')[0]);
+  const [staffDate, setStaffDate] = useState(() => todayISO());
   const [staffTeacherId, setStaffTeacherId] = useState('');
   const [staffStatus, setStaffStatus] = useState<AttendanceStatus>('PRESENT');
 
   const { data: teachersList } = useQuery({
-    queryKey: ['teachers'],
-    queryFn: () => api.get('/teachers?limit=500').then((res) => res.data),
+    queryKey: ['teachers', 'all-active'],
+    queryFn: () => api.get('/teachers?limit=500&status=active').then((res) => res.data),
     enabled: canManageHR() && attendanceTab === 'staff',
   });
 
@@ -85,12 +77,12 @@ export default function Attendance() {
   });
 
   const { data: teacherStats } = useQuery({
-    queryKey: ['attendance-teacher-stats', staffTeacherId, staffDate],
+    queryKey: ['attendance-teacher-stats', staffTeacherId, staffDate.slice(0, 7)],
     queryFn: () => {
-      const d = new Date(staffDate);
-      return api.get(`/attendance/teacher/stats?month=${d.getMonth() + 1}&year=${d.getFullYear()}${staffTeacherId ? `&teacherId=${staffTeacherId}` : ''}`).then((res) => res.data);
+      const [year, month] = staffDate.split('-').map(Number);
+      return api.get(`/attendance/teacher/stats?month=${month}&year=${year}${staffTeacherId ? `&teacherId=${staffTeacherId}` : ''}`).then((res) => res.data);
     },
-    enabled: showStaffAttendance && attendanceTab === 'staff',
+    enabled: showStaffAttendance && attendanceTab === 'staff' && !!staffDate,
   });
 
   const markTeacherAttendanceMutation = useMutation({
@@ -102,7 +94,7 @@ export default function Attendance() {
       showSuccess('Staff attendance saved');
     },
     onError: (err: any) => {
-      showError(err.response?.data?.message || 'Failed to save');
+      showError(err?.message || 'Failed to save');
     },
   });
 
@@ -113,16 +105,16 @@ export default function Attendance() {
   });
 
   // Fetch students for selected class
-  const { data: studentsData } = useQuery({
-    queryKey: ['students', classId],
-    queryFn: () => api.get(`/students?classId=${classId}`).then((res) => res.data),
+  const { data: studentsData, isLoading: studentsLoading } = useQuery({
+    queryKey: ['students', 'class-roll', classId],
+    queryFn: () => api.get(`/students?classId=${classId}&status=active&limit=500`).then((res) => res.data),
     enabled: !!classId && canMarkAttendance(),
   });
 
   // For parents, fetch attendance for all their children (no classId needed)
   // For teachers/admins, fetch by classId
   const isParent = user?.role === 'PARENT';
-  const { data: existingAttendance, isLoading } = useQuery<AttendanceRecord[]>({
+  const { data: existingAttendance, isFetching: isLoading } = useQuery<AttendanceRecord[]>({
     queryKey: ['attendance', date, classId, isParent],
     queryFn: () => {
       if (isParent) {
@@ -149,130 +141,91 @@ export default function Attendance() {
     }
   }, [existingAttendance]);
 
-  const students = studentsData?.students || [];
+  const students: Student[] = useMemo(
+    () =>
+      [...(studentsData?.students ?? [])].sort((x: Student, y: Student) =>
+        `${x.firstName} ${x.lastName}`.localeCompare(`${y.firstName} ${y.lastName}`)
+      ),
+    [studentsData]
+  );
+  const unmarkedCount = students.filter((s) => !attendanceStatuses[s.id]).length;
 
-  // Debounced attendance statuses for auto-save
-  const debouncedStatuses = useDebounce(attendanceStatuses, 2000); // 2 second delay
-
-  // Auto-save function
-  const autoSave = useCallback(async () => {
-    if (!classId || !date || students.length === 0) return;
-
-    // Check if there are actual changes
-    const hasChanges = Object.keys(attendanceStatuses).some(
-      (studentId) => attendanceStatuses[studentId] !== lastSaved[studentId]
-    );
-
-    if (!hasChanges) {
+  /**
+   * Saves only what someone actually marked and has not been saved yet. A pupil
+   * nobody has marked is unmarked, never absent: parents are notified of absences.
+   */
+  const save = useCallback(async (): Promise<boolean> => {
+    const attendances = Object.entries(attendanceStatuses)
+      .filter(([studentId, status]) => status !== lastSaved[studentId])
+      .map(([studentId, status]) => ({ studentId, status }));
+    if (!classId || !date || attendances.length === 0) {
       setHasUnsavedChanges(false);
-      return;
+      return true;
     }
 
     setIsSaving(true);
-    setHasUnsavedChanges(true);
-
     try {
-      const attendances = students.map((student: Student) => ({
-        studentId: student.id,
-        status: attendanceStatuses[student.id] || 'ABSENT',
-      }));
-
-      await api.post('/attendance/bulk', {
-        classId,
-        date,
-        attendances,
-      });
-
-      setLastSaved({ ...attendanceStatuses });
-      setHasUnsavedChanges(false);
-      queryClient.invalidateQueries({ queryKey: ['attendance'] });
-      queryClient.invalidateQueries({ queryKey: ['attendance-stats'] });
+      await api.post('/attendance/bulk', { classId, date, attendances });
+      const saved = Object.fromEntries(attendances.map((a) => [a.studentId, a.status]));
+      setLastSaved((prev) => ({ ...prev, ...saved }));
+      // Keep the cached day in step without refetching over marks made meanwhile.
+      queryClient.invalidateQueries({ queryKey: ['attendance'], refetchType: 'none' });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-overview'] });
       queryClient.invalidateQueries({ queryKey: ['teacher-dashboard'] });
+      return true;
     } catch (error: any) {
       showError(error.message || 'Failed to save attendance');
+      return false;
     } finally {
       setIsSaving(false);
     }
-  }, [attendanceStatuses, classId, date, students, lastSaved, queryClient, showError]);
+  }, [attendanceStatuses, classId, date, lastSaved, queryClient, showError]);
 
-  // Trigger auto-save when debounced statuses change
+  // Save two seconds after the last mark. Not retried on failure: the page keeps
+  // saying "Unsaved changes" and the Save button stays available.
   useEffect(() => {
-    if (Object.keys(debouncedStatuses).length > 0 && hasUnsavedChanges) {
-      autoSave();
-    }
-  }, [debouncedStatuses, hasUnsavedChanges, autoSave]);
+    if (!hasUnsavedChanges) return;
+    const timer = setTimeout(async () => {
+      await save();
+    }, 2000);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a finished save must not schedule another
+  }, [attendanceStatuses, hasUnsavedChanges]);
 
-  const markBulkAttendanceMutation = useMutation({
-    mutationFn: (data: any) => api.post('/attendance/bulk', data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['attendance'] });
-      queryClient.invalidateQueries({ queryKey: ['attendance-stats'] });
-      queryClient.invalidateQueries({ queryKey: ['teacher-dashboard'] });
-      setLastSaved({ ...attendanceStatuses });
-      setHasUnsavedChanges(false);
-      showSuccess('Attendance saved successfully');
-    },
-    onError: (error: any) => {
-      showError(error.message || 'Failed to save attendance');
-    },
-  });
+  // Leaving the page inside those two seconds must not lose the marks.
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => () => void saveRef.current(), []);
 
-  // One-tap toggle: PRESENT <-> ABSENT
-  const handleToggleStatus = (studentId: string) => {
-    const currentStatus = attendanceStatuses[studentId] || 'ABSENT';
-    const newStatus: AttendanceStatus = currentStatus === 'PRESENT' ? 'ABSENT' : 'PRESENT';
-    
+  // What is on screen differs from what the server has.
+  useEffect(() => {
+    setHasUnsavedChanges(
+      Object.entries(attendanceStatuses).some(([id, status]) => status !== lastSaved[id])
+    );
+  }, [attendanceStatuses, lastSaved]);
+
+  /** Marks for one class and day must reach the server before the page moves to another. */
+  const switchTo = async (change: () => void) => {
+    if (hasUnsavedChanges && !(await save())) return;
+    setAttendanceStatuses({});
+    setLastSaved({});
+    change();
+  };
+
+  const setStatus = (studentId: string, status: AttendanceStatus) =>
+    setAttendanceStatuses((prev) => ({ ...prev, [studentId]: status }));
+
+  const handleMarkRemainingPresent = () =>
     setAttendanceStatuses((prev) => ({
+      ...Object.fromEntries(students.map((s) => [s.id, 'PRESENT' as AttendanceStatus])),
       ...prev,
-      [studentId]: newStatus,
-    }));
-    setHasUnsavedChanges(true);
-  };
-
-  // Manual status change (for LATE, EXCUSED)
-  const handleStatusChange = (studentId: string, status: AttendanceStatus) => {
-    setAttendanceStatuses((prev) => ({
-      ...prev,
-      [studentId]: status,
-    }));
-    setHasUnsavedChanges(true);
-  };
-
-  // Bulk mark all present
-  const handleMarkAllPresent = () => {
-    const newStatuses: Record<string, AttendanceStatus> = {};
-    students.forEach((student: Student) => {
-      newStatuses[student.id] = 'PRESENT';
-    });
-    setAttendanceStatuses(newStatuses);
-    setHasUnsavedChanges(true);
-    
-    // Immediate save for bulk action
-    if (saveTimeoutRef.current) {
-      clearTimeout(saveTimeoutRef.current);
-    }
-    saveTimeoutRef.current = setTimeout(() => {
-      autoSave();
-    }, 500);
-  };
-
-  // Manual save button
-  const handleManualSave = () => {
-    if (!classId || !date || students.length === 0) return;
-
-    const attendances = students.map((student: Student) => ({
-      studentId: student.id,
-      status: attendanceStatuses[student.id] || 'ABSENT',
     }));
 
-    markBulkAttendanceMutation.mutate({
-      classId,
-      date,
-      attendances,
-    });
+  const handleManualSave = async () => {
+    if (await save()) showSuccess('Attendance saved successfully');
   };
 
-  const getStatusIcon = (status: AttendanceStatus) => {
+    const getStatusIcon = (status: AttendanceStatus) => {
     switch (status) {
       case 'PRESENT':
         return <Check className="w-5 h-5 text-green-600" />;
@@ -298,22 +251,13 @@ export default function Attendance() {
     }
   };
 
-  // Cleanup timeout on unmount
-  useEffect(() => {
-    return () => {
-      if (saveTimeoutRef.current) {
-        clearTimeout(saveTimeoutRef.current);
-      }
-    };
-  }, []);
-
   return (
     <div>
       <div className="mb-6 sm:mb-8">
         <div className="flex items-center justify-between">
           <div>
             <h1 className="text-2xl sm:text-3xl font-bold text-gray-900">Attendance</h1>
-            <p className="text-sm sm:text-base text-gray-600 mt-2">Mark and track student and staff attendance</p>
+            <p className="text-sm sm:text-base text-gray-600 mt-2">{canMarkAttendance() ? 'Mark and track student and staff attendance' : 'Attendance records'}</p>
           </div>
           {/* Save Status Indicator */}
           {canMarkAttendance() && classId && students.length > 0 && (
@@ -356,10 +300,11 @@ export default function Attendance() {
             <input
               type="date"
               value={date}
+              max={todayISO()}
+              aria-label="Attendance date"
               onChange={(e) => {
-                setDate(e.target.value);
-                setAttendanceStatuses({});
-                setHasUnsavedChanges(false);
+                const value = e.target.value;
+                void switchTo(() => setDate(value));
               }}
               className="input"
             />
@@ -369,10 +314,10 @@ export default function Attendance() {
               <label className="block text-sm font-medium text-gray-700 mb-2">Class</label>
               <select
                 value={classId}
+                aria-label="Class"
                 onChange={(e) => {
-                  setClassId(e.target.value);
-                  setAttendanceStatuses({});
-                  setHasUnsavedChanges(false);
+                  const value = e.target.value;
+                  void switchTo(() => setClassId(value));
                 }}
                 className="input"
               >
@@ -409,7 +354,7 @@ export default function Attendance() {
                           {att.student.firstName} {att.student.lastName}
                         </p>
                         <p className="text-sm opacity-75">
-                          {att.student.class ? `${att.student.class.name}${att.student.class.section ? ` ${att.student.class.section}` : ''}` : ''} • {new Date(att.date).toLocaleDateString()}
+                          {att.student.class ? `${att.student.class.name}${att.student.class.section ? ` ${att.student.class.section}` : ''}` : ''} • {formatDay(att.date)}
                         </p>
                       </div>
                     </div>
@@ -424,7 +369,7 @@ export default function Attendance() {
         </div>
       ) : (
         <>
-          {isLoading ? (
+          {isLoading || studentsLoading ? (
             <div className="text-center py-12">
               <LoadingSpinner size="lg" />
             </div>
@@ -432,21 +377,27 @@ export default function Attendance() {
             <>
               <div className="card mb-6">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
-                  <h2 className="text-lg font-semibold">Mark Attendance</h2>
+                  <div>
+                    <h2 className="text-lg font-semibold">Mark Attendance</h2>
+                    <p className={clsx('text-sm', unmarkedCount ? 'text-amber-700' : 'text-green-700')}>
+                      {unmarkedCount ? `${unmarkedCount} of ${students.length} not marked yet` : `All ${students.length} marked`}
+                    </p>
+                  </div>
                   <div className="flex gap-2">
                     <button
-                      onClick={handleMarkAllPresent}
+                      onClick={handleMarkRemainingPresent}
+                      disabled={unmarkedCount === 0}
                       className="btn btn-secondary text-xs sm:text-sm flex items-center gap-2"
                     >
                       <Check className="w-4 h-4" />
-                      Mark All Present
+                      Mark Rest Present
                     </button>
                     <button
                       onClick={handleManualSave}
-                      disabled={markBulkAttendanceMutation.isPending || isSaving || !hasUnsavedChanges}
+                      disabled={isSaving || !hasUnsavedChanges}
                       className="btn btn-primary text-xs sm:text-sm flex items-center gap-2"
                     >
-                      {markBulkAttendanceMutation.isPending || isSaving ? (
+                      {isSaving ? (
                         <>
                           <LoadingSpinner size="sm" />
                           Saving...
@@ -462,9 +413,8 @@ export default function Attendance() {
                 </div>
                 <div className="space-y-2">
                   {students.map((student: Student) => {
-                    const status = attendanceStatuses[student.id] || 'ABSENT';
-                    const isPresent = status === 'PRESENT';
-                    
+                    const status = attendanceStatuses[student.id];
+
                     return (
                       <div
                         key={student.id}
@@ -478,57 +428,22 @@ export default function Attendance() {
                             {student.firstName} {student.lastName}
                           </span>
                         </div>
-                        <div className="flex items-center gap-2">
-                          {/* One-tap toggle button (PRESENT/ABSENT) */}
-                          <button
-                            onClick={() => handleToggleStatus(student.id)}
-                            className={clsx(
-                              'px-4 py-2 rounded-lg font-medium transition-all active:scale-95 flex items-center gap-2 min-w-[120px] justify-center',
-                              isPresent
-                                ? 'bg-green-500 text-white hover:bg-green-600 shadow-md'
-                                : 'bg-red-500 text-white hover:bg-red-600 shadow-md'
-                            )}
-                          >
-                            {isPresent ? (
-                              <>
-                                <Check className="w-4 h-4" />
-                                Present
-                              </>
-                            ) : (
-                              <>
-                                <X className="w-4 h-4" />
-                                Absent
-                              </>
-                            )}
-                          </button>
-                          
-                          {/* Additional status options (LATE, EXCUSED) */}
-                          <div className="flex gap-1">
+                        <div className="flex flex-wrap items-center gap-2" role="group" aria-label={`Attendance for ${student.firstName} ${student.lastName}`}>
+                          {STATUS_BUTTONS.map(({ value, label, Icon, active }) => (
                             <button
-                              onClick={() => handleStatusChange(student.id, 'LATE')}
+                              key={value}
+                              type="button"
+                              aria-pressed={status === value}
+                              onClick={() => setStatus(student.id, value)}
                               className={clsx(
-                                'px-2 py-1 rounded text-xs font-medium transition-colors',
-                                status === 'LATE'
-                                  ? 'bg-yellow-100 text-yellow-800 border-2 border-yellow-500'
-                                  : 'bg-gray-100 text-gray-700 hover:bg-gray-200 border-2 border-transparent'
+                                'min-h-[2.5rem] px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-1.5 border transition-colors',
+                                status === value ? active : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
                               )}
-                              title="Mark as Late"
                             >
-                              <Clock className="w-3 h-3" />
+                              <Icon className="w-4 h-4" />
+                              {label}
                             </button>
-                            <button
-                              onClick={() => handleStatusChange(student.id, 'EXCUSED')}
-                              className={clsx(
-                                'px-2 py-1 rounded text-xs font-medium transition-colors',
-                                status === 'EXCUSED'
-                                  ? 'bg-blue-100 text-blue-800 border-2 border-blue-500'
-                                  : 'bg-gray-100 text-gray-700 hover:bg-gray-200 border-2 border-transparent'
-                              )}
-                              title="Mark as Excused"
-                            >
-                              <UserCheck className="w-3 h-3" />
-                            </button>
-                          </div>
+                          ))}
                         </div>
                       </div>
                     );
@@ -536,34 +451,11 @@ export default function Attendance() {
                 </div>
                 <div className="mt-4 pt-4 border-t border-gray-200">
                   <p className="text-xs text-gray-500">
-                    💡 Tip: Tap the Present/Absent button to toggle. Changes auto-save after 2 seconds.
+                    Marks save by themselves after two seconds. Pupils you have not marked are left unmarked, not absent.
                   </p>
                 </div>
               </div>
 
-              {existingAttendance && existingAttendance.length > 0 && (
-                <div className="card">
-                  <h2 className="text-lg font-semibold mb-4">Previous Records</h2>
-                  <div className="space-y-2">
-                    {existingAttendance.map((att: AttendanceRecord) => (
-                      <div
-                        key={att.id}
-                        className={clsx('border rounded-lg p-3', getStatusColor(att.status))}
-                      >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-3">
-                            {getStatusIcon(att.status)}
-                            <span className="font-medium">
-                              {att.student.firstName} {att.student.lastName}
-                            </span>
-                          </div>
-                          <span className="text-sm">{att.status}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
             </>
           ) : classId ? (
             <div className="card">
@@ -634,7 +526,7 @@ export default function Attendance() {
               teacherAttendanceList.map((att: any) => (
                 <div key={att.id} className={clsx('border rounded-lg p-3 flex items-center justify-between', getStatusColor(att.status))}>
                   <span className="font-medium">{att.teacher?.firstName} {att.teacher?.lastName}</span>
-                  <span className="text-sm">{new Date(att.date).toLocaleDateString()} — {att.status}</span>
+                  <span className="text-sm">{formatDay(att.date)} — {att.status}</span>
                 </div>
               ))
             ) : (

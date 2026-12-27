@@ -1,30 +1,43 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { AppError } from '../middleware/errorHandler.js';
 import { recordAudit } from '../utils/auditLog.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { appUrl, APP_ROUTES } from '../utils/appUrl.js';
-import { getTeacherAccessibleSubjects, getParentAccessibleStudents, getParentAccessibleClasses, canParentAccessStudent } from '../utils/permissions.js';
+import type { Prisma } from '@prisma/client';
+import { getParentAccessibleClasses, getTeacherAccessibleSubjects } from '../utils/permissions.js';
+import { assertInSchool, requireStudent, studentScope, teacherIdOf } from '../utils/accessScope.js';
+import { queryString, zDate, zText } from '../utils/validation.js';
 import { sendPushToUsers } from '../utils/pushNotification.js';
 
-const createExamSchema = z.object({
-  name: z.string(),
-  classId: z.string().optional(),
-  startDate: z.string().transform((str) => new Date(str)),
-  endDate: z.string().transform((str) => new Date(str)),
-  passingMarks: z.number().min(0).optional(),
-});
+const createExamSchema = z
+  .object({
+    name: z.string().trim().min(1),
+    classId: zText,
+    startDate: zDate,
+    endDate: zDate,
+    passingMarks: z.number().min(0).max(100).optional(),
+  })
+  .refine((e) => e.endDate >= e.startDate, {
+    message: 'End date must be on or after the start date',
+    path: ['endDate'],
+  });
 
-const createExamMarkSchema = z.object({
-  examId: z.string(),
-  studentId: z.string(),
-  subjectId: z.string(),
-  marksObtained: z.number().min(0),
-  maxMarks: z.number().positive(),
-  grade: z.string().optional(),
-  remarks: z.string().optional(),
-});
+const createExamMarkSchema = z
+  .object({
+    examId: z.string(),
+    studentId: z.string(),
+    subjectId: z.string(),
+    marksObtained: z.number().min(0),
+    maxMarks: z.number().positive(),
+    grade: zText,
+    remarks: zText,
+  })
+  .refine((m) => m.marksObtained <= m.maxMarks, {
+    message: 'Marks obtained cannot be more than the maximum',
+    path: ['marksObtained'],
+  });
 
 export const createExam = async (
   req: AuthRequest,
@@ -34,12 +47,13 @@ export const createExam = async (
   try {
     const data = createExamSchema.parse(req.body);
     const schoolId = req.user!.schoolId;
+    await assertInSchool(schoolId, { classId: data.classId });
 
     const exam = await prisma.exam.create({
       data: {
         ...data,
         schoolId,
-        passingMarks: data.passingMarks || 33.0,
+        passingMarks: data.passingMarks ?? 33.0,
       },
       include: {
         _count: {
@@ -125,17 +139,27 @@ export const createExamMark = async (
   try {
     const data = createExamMarkSchema.parse(req.body);
 
-    // TEACHER can only enter marks for assigned subjects
-    if (req.user!.role === 'TEACHER') {
-      const teacher = await prisma.teacher.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (teacher) {
-        const accessibleSubjectIds = await getTeacherAccessibleSubjects(teacher.id);
-        if (!accessibleSubjectIds.includes(data.subjectId)) {
-          throw new AppError('Teacher does not have access to this subject', 403);
-        }
+    const { schoolId } = req.user!;
+    await assertInSchool(schoolId, { examId: data.examId, subjectId: data.subjectId });
+    const student = await requireStudent(req, data.studentId);
+
+    const exam = await prisma.exam.findFirst({ where: { id: data.examId, schoolId } });
+    if (exam?.classId && exam.classId !== student.classId) {
+      throw new AppError('This exam is for a different class', 400);
+    }
+
+    // A teacher enters marks for a subject only in the classes where they teach
+    // it; a head of department enters them across the school.
+    if (req.user!.role === 'TEACHER' && !req.user!.permissions?.includes('hodEnterExamMarks')) {
+      const teacherId = await teacherIdOf(req);
+      const teaches =
+        teacherId &&
+        student.classId &&
+        (await prisma.classSubject.findFirst({
+          where: { teacherId, subjectId: data.subjectId, classId: student.classId },
+        }));
+      if (!teaches) {
+        throw new AppError('You do not teach this subject to this student', 403);
       }
     }
 
@@ -228,65 +252,20 @@ export const getExamMarks = async (
   next: NextFunction
 ) => {
   try {
-    const { examId, studentId, classId } = req.query;
+    const examId = queryString(req.query.examId);
+    const studentId = queryString(req.query.studentId);
+    const classId = queryString(req.query.classId);
 
-    const where: any = {};
+    const where: Prisma.ExamMarkWhereInput = {
+      student: { AND: [await studentScope(req), classId ? { classId } : {}] },
+      ...(examId && { examId }),
+      ...(studentId && { studentId }),
+    };
 
-    if (examId) {
-      where.examId = examId as string;
-    }
-
-    // Students can only see their own marks
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (!me) {
-        throw new AppError('Student not found', 404);
-      }
-      where.studentId = me.id;
-    }
-    // Parents can only see their children's marks
-    else if (req.user!.role === 'PARENT') {
-      const parent = await prisma.parent.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (parent) {
-        const accessibleStudentIds = await getParentAccessibleStudents(parent.id);
-        where.studentId = { in: accessibleStudentIds };
-      } else {
-        where.studentId = { in: [] }; // No access
-      }
-    }
-    // Teachers can only see marks for their assigned subjects
-    else if (req.user!.role === 'TEACHER') {
-      const teacher = await prisma.teacher.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (teacher) {
-        const accessibleSubjectIds = await getTeacherAccessibleSubjects(teacher.id);
-        where.subjectId = { in: accessibleSubjectIds };
-      } else {
-        where.subjectId = { in: [] }; // No access
-      }
-    }
-    else if (studentId) {
-      where.studentId = studentId as string;
-    }
-
-    if (classId) {
-      // Get students in class first
-      const students = await prisma.student.findMany({
-        where: { classId: classId as string },
-        select: { id: true },
-      });
-
-      where.studentId = {
-        in: students.map((s) => s.id),
-      };
+    // Teachers see marks only for the subjects they teach.
+    if (req.user!.role === 'TEACHER') {
+      const teacherId = await teacherIdOf(req);
+      where.subjectId = { in: teacherId ? await getTeacherAccessibleSubjects(teacherId) : [] };
     }
 
     const marks = await prisma.examMark.findMany({
@@ -313,30 +292,7 @@ export const getReportCard = async (
   try {
     const { studentId, examId } = req.params;
 
-    // Students can only access their own report card
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (!me || me.id !== studentId) {
-        throw new AppError('Forbidden', 403);
-      }
-    }
-    // Parents can only access their children's report cards
-    else if (req.user!.role === 'PARENT') {
-      const parent = await prisma.parent.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (!parent) {
-        throw new AppError('Parent not found', 404);
-      }
-      const hasAccess = await canParentAccessStudent(parent.id, studentId);
-      if (!hasAccess) {
-        throw new AppError('Forbidden', 403);
-      }
-    }
+    await requireStudent(req, studentId);
 
     const marks = await prisma.examMark.findMany({
       where: {
@@ -349,8 +305,8 @@ export const getReportCard = async (
       },
     });
 
-    const exam = await prisma.exam.findUnique({
-      where: { id: examId },
+    const exam = await prisma.exam.findFirst({
+      where: { id: examId, schoolId: req.user!.schoolId },
     });
 
     if (!exam) {

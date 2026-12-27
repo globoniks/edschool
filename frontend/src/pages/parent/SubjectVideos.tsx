@@ -5,6 +5,7 @@ import { Video, Play, Search } from 'lucide-react';
 import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
 import { useState } from 'react';
+import { assetUrl } from '../../lib/platform';
 
 export default function ParentSubjectVideos() {
   const { user } = useAuthStore();
@@ -55,7 +56,7 @@ export default function ParentSubjectVideos() {
             <div key={video.id} className="card cursor-pointer hover:shadow-lg transition-shadow">
               <div className="aspect-video bg-gray-200 rounded-lg mb-3 flex items-center justify-center relative">
                 {video.thumbnail ? (
-                  <img src={video.thumbnail} alt={video.title} className="w-full h-full object-cover rounded-lg" />
+                  <img src={assetUrl(video.thumbnail)} alt={video.title} className="w-full h-full object-cover rounded-lg" />
                 ) : (
                   <Video className="w-12 h-12 text-gray-400" />
                 )}

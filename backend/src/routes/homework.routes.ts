@@ -3,7 +3,6 @@ import {
   createHomework,
   getHomeworks,
   getHomeworkSubmissions,
-  submitHomework,
   evaluateHomework,
 } from '../controllers/homework.controller.js';
 import { authenticate, authorize, allowTeacherOrPermission } from '../middleware/auth.middleware.js';

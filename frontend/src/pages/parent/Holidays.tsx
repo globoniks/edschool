@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import api from '../../lib/api';
+import { formatDay, todayISO } from '../../utils/dates';
 import { Calendar } from 'lucide-react';
 import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
@@ -19,13 +20,11 @@ export default function ParentHolidays() {
   }
 
   const upcomingHolidays = holidays?.filter((h: any) => {
-    const holidayDate = new Date(h.date);
-    return holidayDate >= new Date();
+    return h.date.slice(0, 10) >= todayISO();
   }) || [];
 
   const pastHolidays = holidays?.filter((h: any) => {
-    const holidayDate = new Date(h.date);
-    return holidayDate < new Date();
+    return h.date.slice(0, 10) < todayISO();
   }) || [];
 
   return (
@@ -54,6 +53,7 @@ export default function ParentHolidays() {
                             month: 'long',
                             day: 'numeric',
                             year: 'numeric',
+                            timeZone: 'UTC',
                           })}
                         </p>
                       </div>
@@ -81,9 +81,9 @@ export default function ParentHolidays() {
                     <div className="flex items-center gap-3">
                       <Calendar className="w-5 h-5 text-gray-400" />
                       <div>
-                        <p className="font-medium text-sm text-gray-600">{holiday.name}</p>
+                        <p className="font-medium text-sm text-gray-600">{holiday.title}</p>
                         <p className="text-xs text-gray-500">
-                          {new Date(holiday.date).toLocaleDateString()}
+                          {formatDay(holiday.date)}
                         </p>
                       </div>
                     </div>

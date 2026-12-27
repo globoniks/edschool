@@ -6,6 +6,7 @@ import { useAuthStore } from '../store/authStore';
 import { useToast } from '../components/ToastProvider';
 import LoadingSpinner from '../components/LoadingSpinner';
 import EmptyState from '../components/EmptyState';
+import CreateAccount from '../components/CreateAccount';
 
 /** Permission keys that can be assigned to tags (match backend PERMISSION_KEYS) */
 const PERMISSION_KEYS = [
@@ -30,6 +31,7 @@ type UserRow = {
   email: string;
   role: string;
   tags: string[];
+  isActive: boolean;
   profile?: { firstName?: string; lastName?: string };
 };
 
@@ -83,7 +85,7 @@ export default function Users() {
       showSuccess('Tags updated');
     },
     onError: (err: any) => {
-      showError(err?.response?.data?.message || 'Failed to update tags');
+      showError(err?.message || 'Failed to update tags');
     },
   });
 
@@ -99,6 +101,15 @@ export default function Users() {
     onError: (err: any) => {
       showError(err?.message || 'Failed to reset the password');
     },
+  });
+
+  const activeMutation = useMutation({
+    mutationFn: ({ id, isActive }: { id: string; isActive: boolean }) => api.patch(`/users/${id}/active`, { isActive }),
+    onSuccess: (_res, { isActive }) => {
+      queryClient.invalidateQueries({ queryKey: ['users'] });
+      showSuccess(isActive ? 'Account restored' : 'Account suspended and signed out');
+    },
+    onError: (err: any) => showError(err?.message || 'Failed to change the account'),
   });
 
   const copyCredentials = async () => {
@@ -121,7 +132,7 @@ export default function Users() {
       showSuccess('Tag created');
     },
     onError: (err: any) => {
-      showError(err?.response?.data?.message || 'Failed to create tag');
+      showError(err?.message || 'Failed to create tag');
     },
   });
 
@@ -134,7 +145,7 @@ export default function Users() {
       showSuccess('Tag updated');
     },
     onError: (err: any) => {
-      showError(err?.response?.data?.message || 'Failed to update tag');
+      showError(err?.message || 'Failed to update tag');
     },
   });
 
@@ -146,7 +157,7 @@ export default function Users() {
       showSuccess('Tag deleted');
     },
     onError: (err: any) => {
-      showError(err?.response?.data?.message || 'Failed to delete tag');
+      showError(err?.message || 'Failed to delete tag');
     },
   });
 
@@ -231,11 +242,14 @@ export default function Users() {
 
   return (
     <div className="p-4 lg:p-6">
-      <div className="mb-6">
+      <div className="mb-6 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+        <div>
         <h1 className="text-2xl font-bold text-gray-900">Users & permissions</h1>
         <p className="text-gray-600 mt-1">
           Manage tags and assign them to faculty (sub-admins and teachers). Tags define what each role can access.
         </p>
+        </div>
+        <CreateAccount />
       </div>
 
       {/* Manage tags section */}
@@ -290,7 +304,11 @@ export default function Users() {
                         )}
                       </span>
                     </td>
-                    <td className="px-4 py-3 text-right">
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      {/* Built-in tags are shared by every school, so only a super admin changes them. */}
+                      {!t.schoolId && currentUser?.role !== 'SUPER_ADMIN' ? (
+                        <span className="text-xs text-gray-500">Built in</span>
+                      ) : (<>
                       <button
                         type="button"
                         onClick={() => openTagModal('edit', t)}
@@ -307,6 +325,7 @@ export default function Users() {
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
+                      </>)}
                     </td>
                   </tr>
                 ))}
@@ -382,7 +401,7 @@ export default function Users() {
         <div className="mb-3">
           <h2 className="text-lg font-semibold text-gray-900">Account access</h2>
           <p className="text-gray-600 text-sm mt-1">
-            Search for an account to issue a temporary password. The user is required to
+            Search for an account to suspend it or issue a temporary password. The user is required to
             set their own password at next sign-in, and any session they had open is ended.
           </p>
         </div>
@@ -413,8 +432,20 @@ export default function Users() {
                   </span>
                   <span className="block text-sm text-gray-500 truncate">
                     {u.email} · {u.role.replace(/_/g, ' ').toLowerCase()}
+                    {!u.isActive && <span className="text-red-700 font-medium"> · suspended</span>}
                   </span>
                 </div>
+                <div className="flex flex-col sm:flex-row items-end sm:items-center gap-2 sm:gap-4 shrink-0">
+                {u.id !== currentUser?.id && (
+                  <button
+                    type="button"
+                    disabled={activeMutation.isPending}
+                    onClick={() => activeMutation.mutate({ id: u.id, isActive: !u.isActive })}
+                    className={`text-sm font-medium ${u.isActive ? 'text-red-600 hover:text-red-800' : 'text-green-700 hover:text-green-900'}`}
+                  >
+                    {u.isActive ? 'Suspend' : 'Restore'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setResetTarget(u)}
@@ -423,6 +454,7 @@ export default function Users() {
                   <KeyRound className="w-4 h-4" />
                   Reset password
                 </button>
+                </div>
               </li>
             ))}
           </ul>

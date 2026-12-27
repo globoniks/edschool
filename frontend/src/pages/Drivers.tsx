@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import TemporaryPasswordDialog, { type IssuedLogin } from '../components/TemporaryPasswordDialog';
+import { todayISO } from '../utils/dates';
 import api from '../lib/api';
 import { useToast } from '../components/ToastProvider';
 import LoadingSpinner from '../components/LoadingSpinner';
@@ -70,9 +72,8 @@ const EMPTY_FORM = {
   emergencyContactPhone: '',
   emergencyContactRelation: '',
   salary: '',
-  joiningDate: new Date().toISOString().split('T')[0],
+  joiningDate: todayISO(),
   createLogin: true,
-  password: '',
 };
 
 const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'];
@@ -93,6 +94,7 @@ export default function Drivers() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [issuedLogin, setIssuedLogin] = useState<IssuedLogin | null>(null);
 
   const { data: drivers = [], isLoading } = useQuery<DriverRecord[]>({
     queryKey: ['drivers'],
@@ -101,12 +103,13 @@ export default function Drivers() {
 
   const createMutation = useMutation({
     mutationFn: (body: Record<string, unknown>) => api.post('/drivers', body),
-    onSuccess: () => {
+    onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['drivers'] });
       closeModal();
       showSuccess('Driver created successfully');
+      if (res.data?.temporaryPassword) setIssuedLogin(res.data);
     },
-    onError: (e: any) => showError(e.response?.data?.error || 'Failed to create driver'),
+    onError: (e: any) => showError(e?.message || 'Failed to create driver'),
   });
 
   const updateMutation = useMutation({
@@ -116,7 +119,7 @@ export default function Drivers() {
       closeModal();
       showSuccess('Driver updated');
     },
-    onError: (e: any) => showError(e.response?.data?.error || 'Failed to update driver'),
+    onError: (e: any) => showError(e?.message || 'Failed to update driver'),
   });
 
   const deleteMutation = useMutation({
@@ -126,7 +129,7 @@ export default function Drivers() {
       setDeleteId(null);
       showSuccess('Driver removed');
     },
-    onError: (e: any) => showError(e.response?.data?.error || 'Failed to delete driver'),
+    onError: (e: any) => showError(e?.message || 'Failed to delete driver'),
   });
 
   const toggleMutation = useMutation({
@@ -135,7 +138,7 @@ export default function Drivers() {
       queryClient.invalidateQueries({ queryKey: ['drivers'] });
       showSuccess('Status updated');
     },
-    onError: (e: any) => showError(e.response?.data?.error || 'Failed to update status'),
+    onError: (e: any) => showError(e?.message || 'Failed to update status'),
   });
 
   const closeModal = () => {
@@ -173,7 +176,6 @@ export default function Drivers() {
       salary: d.salary != null ? String(d.salary) : '',
       joiningDate: d.joiningDate ? d.joiningDate.split('T')[0] : '',
       createLogin: false,
-      password: '',
     });
     setModalOpen(true);
   };
@@ -223,7 +225,6 @@ export default function Drivers() {
       updateMutation.mutate({ id: editId, ...payload });
     } else {
       payload.createLogin = form.createLogin;
-      if (form.password.trim()) payload.password = form.password.trim();
       createMutation.mutate(payload);
     }
   };
@@ -503,12 +504,9 @@ export default function Drivers() {
                     <span className="text-sm text-gray-700">Create login account for this driver</span>
                   </label>
                   {form.createLogin && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <FormField label="Login Email" hint={!form.email ? 'Will use employeeId@driver.local' : `Will use: ${form.email}`}>
-                        <Input disabled value={form.email || `${form.employeeId || 'empid'}@driver.local`} className="bg-gray-50" />
-                      </FormField>
-                      <FormField label="Password" hint="Default: driver123">
-                        <Input type="password" value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} placeholder="Leave empty for default" />
+                    <div className="">
+                      <FormField label="Login Email" hint={!form.email ? 'No email given, so a sign-in address is made for them and shown after saving' : `A one-time password is shown after saving. Will use: ${form.email}`}>
+                        <Input disabled value={form.email || 'Made when you save'} className="bg-gray-50" />
                       </FormField>
                     </div>
                   )}
@@ -530,6 +528,8 @@ export default function Drivers() {
           </div>
         </div>
       )}
+
+      <TemporaryPasswordDialog login={issuedLogin} onClose={() => setIssuedLogin(null)} />
 
       <ConfirmDialog
         isOpen={!!deleteId}

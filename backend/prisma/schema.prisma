@@ -2,6 +2,7 @@
 
 generator client {
   provider = "prisma-client-js"
+  previewFeatures = ["omitApi"]
 }
 
 datasource db {
@@ -28,6 +29,7 @@ model School {
   subjects      Subject[]
   students      Student[]
   teachers      Teacher[]
+  parents       Parent[]
   fees          FeeStructure[]
   exams         Exam[]
   announcements Announcement[]
@@ -43,6 +45,18 @@ model School {
   curricula     Curriculum[]
   leaves        Leave[]
   auditLogs     AuditLog[]
+  admissionEnquiries AdmissionEnquiry[]
+  certificates       Certificate[]
+  substitutions      Substitution[]
+  libraryBooks       LibraryBook[]
+  libraryLoans       LibraryLoan[]
+  visitors           Visitor[]
+  gatePasses         GatePass[]
+  feeReminders       FeeReminder[]
+  subscription       SchoolSubscription?
+  paymentAccount     SchoolPaymentAccount?
+  gatewayOrders      GatewayOrder[]
+  outboundMessages   OutboundMessage[]
 
   @@index([code])
 }
@@ -140,7 +154,7 @@ enum TagType {
 model Tag {
   id          String   @id @default(cuid())
   name        String
-  slug        String   @unique
+  slug        String
   type        TagType
   schoolId    String?
   permissions Json
@@ -151,6 +165,7 @@ model Tag {
 
   @@index([type])
   @@index([schoolId])
+  @@unique([schoolId, slug])
 }
 
 model UserTag {
@@ -274,6 +289,7 @@ model CurriculumChapter {
   title        String
   order        Int      @default(0)
   description  String?
+  completedAt  DateTime? // set when the class has finished the chapter
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
@@ -287,7 +303,7 @@ model Student {
   id              String   @id @default(cuid())
   schoolId        String
   userId          String?  @unique
-  admissionNumber String   @unique
+  admissionNumber String
   firstName       String
   lastName        String
   dateOfBirth     DateTime
@@ -312,29 +328,39 @@ model Student {
   feePayments         FeePayment[]
   homeworkSubmissions HomeworkSubmission[]
   studentTransport    StudentTransport[]
+  admissionEnquiry    AdmissionEnquiry?
+  certificates        Certificate[]
+  libraryLoans        LibraryLoan[]
+  gatePasses          GatePass[]
+  feeReminders        FeeReminder[]
+  outboundMessages   OutboundMessage[]
 
   @@index([schoolId])
   @@index([admissionNumber])
   @@index([classId])
+  @@unique([schoolId, admissionNumber])
 }
 
 // Parent management
 model Parent {
   id         String   @id @default(cuid())
+  schoolId   String?
   userId     String?  @unique
   firstName  String
   lastName   String
-  phone      String   @unique
+  phone      String
   email      String?
   occupation String?
   address    String?
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
+  school   School?         @relation(fields: [schoolId], references: [id], onDelete: Cascade)
   user     User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
   students ParentStudent[]
 
   @@index([phone])
+  @@unique([schoolId, phone])
 }
 
 // Parent-Student relationship
@@ -359,7 +385,7 @@ model Teacher {
   id            String    @id @default(cuid())
   schoolId      String
   userId        String?   @unique
-  employeeId    String    @unique
+  employeeId    String
   firstName     String
   lastName      String
   dateOfBirth   DateTime?
@@ -384,9 +410,13 @@ model Teacher {
   teacherAttendance     TeacherAttendance[]
   classMoments          ClassMoment[]
   leaves                Leave[]
+  coveredFor            Substitution[]      @relation("SubstitutionAbsent")
+  substitutions         Substitution[]      @relation("SubstitutionCover")
+  libraryLoans          LibraryLoan[]
 
   @@index([schoolId])
   @@index([employeeId])
+  @@unique([schoolId, employeeId])
 }
 
 // Attendance management
@@ -520,6 +550,7 @@ model FeePayment {
   discount       Float         @default(0)
   scholarship    Float         @default(0)
   finalAmount    Float
+  amountPaid      Float         @default(0) // received so far; due = finalAmount - amountPaid
   status         PaymentStatus
   paymentDate    DateTime?
   dueDate        DateTime
@@ -532,6 +563,7 @@ model FeePayment {
 
   student      Student      @relation(fields: [studentId], references: [id], onDelete: Cascade)
   feeStructure FeeStructure @relation(fields: [feeStructureId], references: [id], onDelete: Cascade)
+  gatewayOrders GatewayOrder[]
 
   @@index([studentId])
   @@index([status])
@@ -606,6 +638,7 @@ model Timetable {
   class   Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
   subject Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
   teacher Teacher? @relation(fields: [teacherId], references: [id], onDelete: SetNull)
+  substitutions Substitution[]
 
   @@index([schoolId, classId])
   @@index([teacherId])
@@ -800,7 +833,7 @@ model Driver {
   id                       String    @id @default(cuid())
   schoolId                 String
   userId                   String?   @unique
-  employeeId               String    @unique
+  employeeId               String
   firstName                String
   lastName                 String
   dateOfBirth              DateTime?
@@ -829,6 +862,7 @@ model Driver {
 
   @@index([schoolId])
   @@index([employeeId])
+  @@unique([schoolId, employeeId])
 }
 
 model Route {
@@ -934,4 +968,330 @@ model StudentTransport {
 
   @@index([studentId])
   @@index([routeId])
+}
+
+// Admissions: a family's enquiry, from first contact to an admitted student
+enum EnquiryStage {
+  NEW
+  CONTACTED
+  VISITED
+  OFFERED
+  ADMITTED
+  LOST
+}
+
+model AdmissionEnquiry {
+  id           String       @id @default(cuid())
+  schoolId     String
+  firstName    String // the child
+  lastName     String
+  dateOfBirth  DateTime?
+  gender       String?
+  gradeSought  String // free text: the class may not exist yet
+  guardianName String
+  phone        String
+  email        String?
+  source       String? // Walk-in, Referral, Website...
+  stage        EnquiryStage @default(NEW)
+  followUpOn   DateTime? // calendar day, midnight UTC
+  lostReason   String?
+  studentId    String?      @unique // set when admitted
+  createdById  String?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  school  School        @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  student Student?      @relation(fields: [studentId], references: [id], onDelete: SetNull)
+  notes   EnquiryNote[]
+
+  @@index([schoolId, stage])
+  @@index([schoolId, followUpOn])
+}
+
+model EnquiryNote {
+  id         String   @id @default(cuid())
+  enquiryId  String
+  content    String
+  authorName String
+  createdAt  DateTime @default(now())
+
+  enquiry AdmissionEnquiry @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+
+  @@index([enquiryId])
+}
+
+// Certificates: numbered per school, type and year. Never edited or deleted, only cancelled.
+enum CertificateType {
+  TRANSFER
+  BONAFIDE
+  CHARACTER
+}
+
+model Certificate {
+  id           String          @id @default(cuid())
+  schoolId     String
+  studentId    String
+  type         CertificateType
+  year         Int
+  number       Int
+  serial       String // as printed, e.g. TC/2026/0001
+  details      Json // what the certificate says, frozen when it was issued
+  issuedById   String?
+  issuedAt     DateTime        @default(now())
+  cancelledAt  DateTime?
+  cancelReason String?
+
+  school  School  @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([schoolId, type, year, number])
+  @@index([studentId])
+}
+
+// One period of an absent teacher, covered by a colleague on one date
+model Substitution {
+  id                  String   @id @default(cuid())
+  schoolId            String
+  timetableId         String
+  date                DateTime // calendar day, midnight UTC
+  absentTeacherId     String
+  substituteTeacherId String
+  note                String?
+  createdById         String?
+  createdAt           DateTime @default(now())
+
+  school            School    @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  timetable         Timetable @relation(fields: [timetableId], references: [id], onDelete: Cascade)
+  absentTeacher     Teacher   @relation("SubstitutionAbsent", fields: [absentTeacherId], references: [id], onDelete: Cascade)
+  substituteTeacher Teacher   @relation("SubstitutionCover", fields: [substituteTeacherId], references: [id], onDelete: Cascade)
+
+  @@unique([timetableId, date])
+  @@index([schoolId, date])
+  @@index([substituteTeacherId, date])
+}
+
+// Library
+model LibraryBook {
+  id          String   @id @default(cuid())
+  schoolId    String
+  title       String
+  author      String?
+  isbn        String?
+  category    String?
+  shelf       String?
+  totalCopies Int      @default(1)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  school School        @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  loans  LibraryLoan[]
+
+  @@index([schoolId, title])
+}
+
+/// Borrowed by a student or a teacher, never both.
+model LibraryLoan {
+  id         String    @id @default(cuid())
+  schoolId   String
+  bookId     String
+  studentId  String?
+  teacherId  String?
+  issuedAt   DateTime  @default(now())
+  dueDate    DateTime // calendar day, midnight UTC
+  returnedAt DateTime?
+  fine       Float     @default(0)
+  issuedById String?
+
+  school  School      @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  book    LibraryBook @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  student Student?    @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  teacher Teacher?    @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  @@index([schoolId, returnedAt])
+  @@index([bookId])
+  @@index([studentId])
+  @@index([teacherId])
+}
+
+// Front desk
+model Visitor {
+  id           String    @id @default(cuid())
+  schoolId     String
+  name         String
+  phone        String
+  purpose      String
+  personToMeet String?
+  badgeNumber  String?
+  checkedInAt  DateTime  @default(now())
+  checkedOutAt DateTime?
+  createdById  String?
+
+  school School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  @@index([schoolId, checkedInAt])
+}
+
+/// A student leaving during school hours, and who took them.
+model GatePass {
+  id             String   @id @default(cuid())
+  schoolId       String
+  studentId      String
+  reason         String
+  collectedBy    String
+  relationship   String
+  collectorPhone String?
+  /// The collector is a guardian on the student's record, not just a name typed in.
+  knownGuardian  Boolean  @default(false)
+  leftAt         DateTime @default(now())
+  issuedById     String?
+
+  school  School  @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([schoolId, leftAt])
+  @@index([studentId])
+}
+
+// One overdue-fee reminder sent to a student's parents
+model FeeReminder {
+  id        String   @id @default(cuid())
+  schoolId  String
+  studentId String
+  amount    Float // outstanding when it was sent
+  sentById  String?
+  sentAt    DateTime @default(now())
+
+  school  School  @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([studentId, sentAt])
+  @@index([schoolId])
+}
+
+enum PlanInterval {
+  MONTHLY
+  YEARLY
+}
+
+/// What the platform sells to schools.
+model Plan {
+  id               String       @id @default(cuid())
+  name             String       @unique
+  description      String?
+  pricePaise       Int // for the whole school, or for each student when perStudent; before GST
+  interval         PlanInterval
+  perStudent       Boolean      @default(false)
+  minStudents      Int          @default(1) // fewest students a per-student plan is charged for
+  studentLimit     Int? // shown to the school, not enforced; null = unlimited
+  messagesIncluded Int          @default(0) // WhatsApp and SMS per calendar month; for each student when perStudent
+  isActive         Boolean      @default(true)
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  subscriptions SchoolSubscription[]
+  orders        GatewayOrder[]
+}
+
+/// A school's plan. Whether it is current follows from paidUntil and is never stored.
+model SchoolSubscription {
+  id        String   @id @default(cuid())
+  schoolId  String   @unique
+  planId    String
+  isTrial   Boolean  @default(false)
+  paidUntil DateTime // last day covered, midnight UTC
+  students  Int? // how many a per-student plan was paid for; null = none counted yet
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  school School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  plan   Plan   @relation(fields: [planId], references: [id], onDelete: Restrict)
+
+  @@index([planId])
+}
+
+/// The school's own Razorpay account: fees go straight to it, never through the platform.
+model SchoolPaymentAccount {
+  id               String   @id @default(cuid())
+  schoolId         String   @unique
+  keyId            String
+  keySecretEnc     String // encrypted, see utils/secretBox.ts
+  webhookSecretEnc String
+  enabled          Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  school School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+}
+
+enum GatewayPurpose {
+  FEE
+  SUBSCRIPTION
+}
+
+enum GatewayOrderStatus {
+  CREATED
+  PAID
+  REVIEW // money arrived but could not be applied; someone has to refund or enter it
+}
+
+/// One Razorpay order: what we asked for, and what became of it.
+model GatewayOrder {
+  id               String             @id @default(cuid())
+  schoolId         String
+  purpose          GatewayPurpose
+  feePaymentId     String?
+  planId           String?
+  orderId          String             @unique // Razorpay's id
+  keyId            String // the account it was created in
+  amountPaise      Int // what is charged, GST included
+  gstPaise         Int                @default(0) // the GST within amountPaise; subscriptions only
+  students         Int? // students a per-student plan is being paid for
+  status           GatewayOrderStatus @default(CREATED)
+  gatewayPaymentId String?            @unique
+  reviewReason     String?
+  resolvedAt       DateTime?
+  resolutionNote   String?
+  paidAt           DateTime?
+  createdById      String?
+  createdAt        DateTime           @default(now())
+
+  school     School      @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  feePayment FeePayment? @relation(fields: [feePaymentId], references: [id], onDelete: SetNull)
+  plan       Plan?       @relation(fields: [planId], references: [id], onDelete: SetNull)
+
+  @@index([schoolId, purpose, createdAt])
+  @@index([feePaymentId])
+}
+
+enum MessageChannel {
+  WHATSAPP
+  SMS
+}
+
+enum OutboundStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+/// A paid message sent through MSG91. Rows that did not fail count against the plan's allowance.
+model OutboundMessage {
+  id        String         @id @default(cuid()) // also MSG91's CRQID
+  schoolId  String
+  studentId String?
+  channel   MessageChannel
+  phone     String
+  requestId String?
+  status    OutboundStatus @default(QUEUED)
+  error     String?
+  createdAt DateTime       @default(now())
+
+  school  School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  student Student? @relation(fields: [studentId], references: [id], onDelete: SetNull)
+
+  @@index([schoolId, createdAt])
+  @@index([requestId])
 }

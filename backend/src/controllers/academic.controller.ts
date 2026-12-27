@@ -1,26 +1,29 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
+import { assertInSchool } from '../utils/accessScope.js';
+import { zText } from '../utils/validation.js';
 
 const createClassSchema = z.object({
-  name: z.string(),
-  section: z.string().optional(),
-  academicYear: z.string(),
-  capacity: z.number().positive().optional(),
+  name: z.string().trim().min(1),
+  section: zText,
+  academicYear: z.string().trim().min(1),
+  capacity: z.number().int().positive().optional(),
 });
 
 const createSubjectSchema = z.object({
-  name: z.string(),
-  code: z.string().optional(),
-  description: z.string().optional(),
+  name: z.string().trim().min(1),
+  code: zText,
+  description: zText,
 });
 
 const assignClassSubjectSchema = z.object({
   classId: z.string(),
   subjectId: z.string(),
-  teacherId: z.string().optional(),
+  /** Blank or null leaves the subject without a teacher. */
+  teacherId: zText,
 });
 
 const updateClassSchema = z.object({
@@ -36,6 +39,14 @@ export const createClass = async (
   try {
     const data = createClassSchema.parse(req.body);
     const schoolId = req.user!.schoolId;
+
+    // The unique index can't catch this: Postgres treats two blank sections as different.
+    const duplicate = await prisma.class.findFirst({
+      where: { schoolId, name: data.name, section: data.section ?? null, academicYear: data.academicYear },
+    });
+    if (duplicate) {
+      throw new AppError('That class already exists for this academic year', 400);
+    }
 
     const class_ = await prisma.class.create({
       data: {
@@ -84,7 +95,7 @@ export const getClasses = async (
           },
         },
         classTeacher: {
-          select: { id: true, firstName: true, lastName: true, email: true, employeeId: true },
+          select: { id: true, firstName: true, lastName: true, employeeId: true },
         },
       },
       orderBy: { name: 'asc' },
@@ -144,6 +155,7 @@ export const assignClassSubject = async (
 ) => {
   try {
     const data = assignClassSubjectSchema.parse(req.body);
+    await assertInSchool(req.user!.schoolId, data);
 
     const classSubject = await prisma.classSubject.upsert({
       where: {
@@ -159,7 +171,7 @@ export const assignClassSubject = async (
       include: {
         class: true,
         subject: true,
-        teacher: true,
+        teacher: { select: { id: true, firstName: true, lastName: true, employeeId: true } },
       },
     });
 
@@ -176,12 +188,13 @@ export const getClassSubjects = async (
 ) => {
   try {
     const { classId } = req.params;
+    await assertInSchool(req.user!.schoolId, { classId });
 
     const classSubjects = await prisma.classSubject.findMany({
       where: { classId },
       include: {
         subject: true,
-        teacher: true,
+        teacher: { select: { id: true, firstName: true, lastName: true, employeeId: true } },
       },
     });
 
@@ -231,7 +244,7 @@ export const getClassFull = async (
       where: { id: classId, schoolId },
       include: {
         _count: { select: { students: true } },
-        classTeacher: { select: { id: true, firstName: true, lastName: true, email: true, employeeId: true } },
+        classTeacher: { select: { id: true, firstName: true, lastName: true, employeeId: true } },
         subjects: {
           include: {
             subject: true,
@@ -281,7 +294,7 @@ export const updateClass = async (
       },
       include: {
         _count: { select: { students: true, subjects: true } },
-        classTeacher: { select: { id: true, firstName: true, lastName: true, email: true, employeeId: true } },
+        classTeacher: { select: { id: true, firstName: true, lastName: true, employeeId: true } },
       },
     });
 

@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
 import { Outlet, Link, useLocation, Navigate } from 'react-router-dom';
 import { useAuthStore } from '../store/authStore';
+import PlanBanner from './PlanBanner';
+import { signOut } from '../lib/session';
 import {
   LayoutDashboard,
   Users,
@@ -27,6 +29,15 @@ import {
   ScrollText,
   KeyRound,
   Building2,
+  CreditCard,
+  Receipt,
+  Network,
+  UserPlus,
+  Award,
+  Repeat,
+  Library,
+  DoorOpen,
+  BellRing,
 } from 'lucide-react';
 import BottomNavigation from './BottomNavigation';
 import Logo from './Logo';
@@ -39,15 +50,22 @@ const navigation: { name: string; href: string; icon: typeof LayoutDashboard; sh
   { name: 'Parent Portal', href: '/app/parent-portal', icon: UserCircle, show: (p) => p.showParentPortal() },
   { name: 'Holidays', href: '/app/holidays', icon: Calendar, show: (p) => p.role !== 'DRIVER' },
   { name: 'Students', href: '/app/students', icon: Users, show: (p) => p.canViewStudents() },
+  { name: 'Admissions', href: '/app/admissions', icon: UserPlus, show: (p) => p.canManageStudents() },
+  { name: 'Certificates', href: '/app/certificates', icon: Award, show: (p) => p.canManageStudents() },
+  { name: 'Front desk', href: '/app/front-desk', icon: DoorOpen, show: (p) => p.canManageHR() },
   { name: 'Teachers', href: '/app/teachers', icon: GraduationCap, show: (p) => p.canManageTeachers() },
   { name: 'Drivers', href: '/app/drivers', icon: Shield, show: (p) => p.canManageDrivers() },
   { name: 'Transport', href: '/app/transport', icon: Bus, show: (p) => p.canManageTransport() },
   { name: 'Attendance', href: '/app/attendance', icon: Calendar, show: (p) => p.canViewAttendance() },
   { name: 'Leave', href: '/app/leave', icon: CalendarOff, show: (p) => p.role === 'TEACHER' || p.canManageHR() },
+  { name: 'Substitutions', href: '/app/substitutions', icon: Repeat, show: (p) => p.role === 'TEACHER' || p.canManageHR() || p.canManageAcademic() },
   { name: 'Fees', href: '/app/fees', icon: DollarSign, show: (p) => p.canViewFees() },
+  { name: 'Fee reminders', href: '/app/fee-reminders', icon: BellRing, show: (p) => p.canManageFees() },
+  { name: 'Online payments', href: '/app/online-payments', icon: CreditCard, show: (p) => p.canManageFees() },
   { name: 'Exams', href: '/app/exams', icon: FileText, show: (p) => p.canViewExams() },
   { name: 'Timetable', href: '/app/timetable', icon: Clock, show: (p) => p.canViewTimetable() },
   { name: 'Homework', href: '/app/homework', icon: BookOpen, show: (p) => p.canViewHomework() },
+  { name: 'Library', href: '/app/library', icon: Library, show: (p) => p.canManageAcademic() },
   { name: 'Announcements', href: '/app/announcements', icon: Bell, show: (p) => p.canViewAnnouncements() },
   { name: 'Class photos', href: '/app/class-moments', icon: Camera, show: (p) => p.canViewClassMoments() },
   { name: 'Messages', href: '/app/messages', icon: MessageSquare, show: () => true },
@@ -55,7 +73,12 @@ const navigation: { name: string; href: string; icon: typeof LayoutDashboard; sh
   { name: 'Users & permissions', href: '/app/users', icon: User, show: (p) => p.showUsersAndPermissions() },
   { name: 'Audit trail', href: '/app/audit-logs', icon: ScrollText, show: (p) => p.showUsersAndPermissions() },
   { name: 'School settings', href: '/app/school-settings', icon: Building2, show: (p) => p.showUsersAndPermissions() },
+  { name: 'Plan and billing', href: '/app/billing', icon: Receipt, show: (p) => p.role === 'SCHOOL_ADMIN' },
+  { name: 'Schools and plans', href: '/app/platform', icon: Network, show: (p) => p.role === 'SUPER_ADMIN' },
 ];
+
+/** Pages whose data the server refuses to anyone the menu hides them from. */
+const RESTRICTED = ['/app/fees', '/app/leave', '/app/drivers', '/app/transport', '/app/online-payments', '/app/billing', '/app/platform'];
 
 function getProfileHref(role: string | undefined): string {
   if (role === 'PARENT') return '/app/parent/profile';
@@ -73,8 +96,12 @@ function getDefaultRoute(role: string | undefined): string {
 
 export default function Layout() {
   const location = useLocation();
-  const { user, logout } = useAuthStore();
+  const { user } = useAuthStore();
   const permissions = usePermissions();
+  const forbidden = navigation.some(
+    ({ href, show }) =>
+      RESTRICTED.includes(href) && (location.pathname === href || location.pathname.startsWith(`${href}/`)) && !show?.(permissions)
+  );
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement>(null);
@@ -168,7 +195,7 @@ export default function Layout() {
                   <p className="text-sm font-bold text-blue-900 truncate">
                     {user?.profile?.firstName} {user?.profile?.lastName}
                   </p>
-                  <p className="text-xs text-slate-400 truncate capitalize">{user?.role?.toLowerCase()}</p>
+                  <p className="text-xs text-slate-400 truncate capitalize">{user?.role?.replace(/_/g, ' ').toLowerCase()}</p>
                 </div>
                 <Link
                   to={profileHref}
@@ -188,7 +215,7 @@ export default function Layout() {
                 </Link>
                 <button
                   type="button"
-                  onClick={() => { setUserMenuOpen(false); logout(); }}
+                  onClick={() => { setUserMenuOpen(false); void signOut(); }}
                   className="flex items-center gap-2 w-full px-4 py-2.5 text-sm text-red-600 hover:bg-red-50 text-left transition-colors"
                 >
                   <LogOut className="w-4 h-4 flex-shrink-0" />
@@ -210,7 +237,7 @@ export default function Layout() {
           'lg:translate-x-0 lg:max-w-none'
         )}
       >
-        <div className="flex flex-col h-full pt-16 lg:pt-0">
+        <div className="flex flex-col h-full pt-[calc(4rem+env(safe-area-inset-top))] lg:pt-0">
           {/* Logo — Desktop only */}
           <div className="hidden lg:flex items-center gap-3 h-16 px-6 border-b border-slate-200/60">
             <Logo variant="stacked" size="md" subtitle="Management Portal" />
@@ -250,12 +277,12 @@ export default function Layout() {
                 <p className="text-sm font-semibold text-blue-900 truncate">
                   {user?.profile?.firstName} {user?.profile?.lastName}
                 </p>
-                <p className="text-xs text-slate-400 capitalize">{user?.role?.toLowerCase()}</p>
+                <p className="text-xs text-slate-400 capitalize">{user?.role?.replace(/_/g, ' ').toLowerCase()}</p>
               </div>
             </div>
             <button
               type="button"
-              onClick={logout}
+              onClick={() => void signOut()}
               className="flex items-center w-full min-h-[2.5rem] px-3 py-2 text-sm text-red-600 hover:bg-red-50 rounded-xl transition-colors"
             >
               <LogOut className="w-4 h-4 mr-2 flex-shrink-0" />
@@ -274,9 +301,14 @@ export default function Layout() {
       )}
 
       {/* ── Main content ────────────────────────────────────────── */}
-      <div className={`pt-16 w-full min-w-0 ${isParent || isDriver ? '' : 'lg:pl-64 lg:pt-0'}`}>
-        <main className="p-4 sm:p-5 md:p-6 lg:p-8 max-w-full overflow-x-hidden pb-20 md:pb-8">
-          <Outlet />
+      <div className={`pt-[calc(4rem+env(safe-area-inset-top))] w-full min-w-0 ${isParent || isDriver ? '' : 'lg:pl-64 lg:pt-0'}`}>
+        <main className="p-4 sm:p-5 md:p-6 lg:p-8 max-w-full overflow-x-hidden pb-[calc(5rem+env(safe-area-inset-bottom))] md:pb-8">
+          <PlanBanner />
+          {forbidden ? (
+            <p className="card text-gray-700">Your account does not have access to this page.</p>
+          ) : (
+            <Outlet />
+          )}
         </main>
       </div>
 

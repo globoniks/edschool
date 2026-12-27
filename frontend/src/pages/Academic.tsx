@@ -69,9 +69,9 @@ export default function Academic() {
   });
 
   const { data: teachers } = useQuery({
-    queryKey: ['teachers'],
-    queryFn: () => api.get('/teachers?limit=500').then((res) => res.data),
-    enabled: assignOpen || !!classTeacherModal,
+    queryKey: ['teachers', 'all-active'],
+    queryFn: () => api.get('/teachers?limit=500&status=active').then((res) => res.data),
+    enabled: assignOpen || !!classTeacherModal || !!classSetupClassId,
   });
 
   const createClassMutation = useMutation({
@@ -83,7 +83,7 @@ export default function Academic() {
       showSuccess('Class created successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create class');
+      showError(error?.message || 'Failed to create class');
     },
   });
 
@@ -96,12 +96,12 @@ export default function Academic() {
       showSuccess('Subject created successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create subject');
+      showError(error?.message || 'Failed to create subject');
     },
   });
 
   const assignClassSubjectMutation = useMutation({
-    mutationFn: (data: any) => api.post('/academic/class-subjects', { ...data, teacherId: data.teacherId || undefined }),
+    mutationFn: (data: any) => api.post('/academic/class-subjects', { ...data, teacherId: data.teacherId || null }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['classes'] });
       queryClient.invalidateQueries({ queryKey: ['classFull', classSetupClassId] });
@@ -110,7 +110,7 @@ export default function Academic() {
       showSuccess('Subject assigned to class');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to assign subject');
+      showError(error?.message || 'Failed to assign subject');
     },
   });
 
@@ -123,7 +123,7 @@ export default function Academic() {
       showSuccess('Class teacher updated');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to update class teacher');
+      showError(error?.message || 'Failed to update class teacher');
     },
   });
 
@@ -136,7 +136,7 @@ export default function Academic() {
       showSuccess('Subject removed from class');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to remove subject');
+      showError(error?.message || 'Failed to remove subject');
     },
   });
 
@@ -149,7 +149,7 @@ export default function Academic() {
       showSuccess('Curriculum created');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create curriculum');
+      showError(error?.message || 'Failed to create curriculum');
     },
   });
 
@@ -163,8 +163,20 @@ export default function Academic() {
       showSuccess('Chapter added');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to add chapter');
+      showError(error?.message || 'Failed to add chapter');
     },
+  });
+
+  const completeChapterMutation = useMutation({
+    mutationFn: ({ id, completed }: { id: string; completed: boolean }) =>
+      api.patch(`/curriculum/chapters/${id}/completion`, { completed }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['curriculaByClass', curriculumClassId] });
+      setCurriculumEditor((e) =>
+        e ? { ...e, chapters: e.chapters.map((c: any) => (c.id === res.data.id ? { ...c, completedAt: res.data.completedAt } : c)) } : null
+      );
+    },
+    onError: (error: any) => showError(error?.message || 'Failed to update the chapter'),
   });
 
   const deleteChapterMutation = useMutation({
@@ -175,7 +187,7 @@ export default function Academic() {
       showSuccess('Chapter removed');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to remove chapter');
+      showError(error?.message || 'Failed to remove chapter');
     },
   });
 
@@ -188,7 +200,7 @@ export default function Academic() {
       showSuccess('Order updated');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to reorder');
+      showError(error?.message || 'Failed to reorder');
     },
   });
 
@@ -312,7 +324,7 @@ export default function Academic() {
         </div>
       )}
 
-      {activeTab === 'curriculum' && canManageAcademicSetup() && (
+      {activeTab === 'curriculum' && (
         <div className="card">
           <div className="mb-4">
             <label className="block text-sm font-medium text-gray-700 mb-1">Class</label>
@@ -335,8 +347,10 @@ export default function Academic() {
                   return (
                     <div key={cs.id} className="border border-gray-200 rounded-lg p-4 flex items-center justify-between">
                       <span className="font-medium">{cs.subject?.name}</span>
-                      <span className="text-sm text-gray-500">{curriculum?.chapters?.length ?? 0} chapters</span>
-                      <button
+                      <span className="text-sm text-gray-500">
+                        {curriculum?.chapters?.filter((c: any) => c.completedAt).length ?? 0} of {curriculum?.chapters?.length ?? 0} chapters covered
+                      </span>
+                      {(curriculum || canManageAcademicSetup()) && <button
                         type="button"
                         onClick={() => {
                           if (curriculum) {
@@ -353,8 +367,8 @@ export default function Academic() {
                         disabled={createCurriculumMutation.isPending}
                         className="btn btn-secondary text-sm"
                       >
-                        {curriculum ? 'Edit curriculum' : 'Add curriculum'}
-                      </button>
+                        {!curriculum ? 'Add curriculum' : canManageAcademicSetup() ? 'Edit curriculum' : 'Mark progress'}
+                      </button>}
                     </div>
                   );
                 })
@@ -706,7 +720,8 @@ export default function Academic() {
               </button>
             </div>
             <div className="p-6">
-              <div className="flex gap-2 mb-4">
+              <p className="text-sm text-gray-600 mb-3">Tick a chapter once it has been taught. Parents see the progress.</p>
+              {canManageAcademicSetup() && <div className="flex gap-2 mb-4">
                 <input
                   type="text"
                   value={newChapterTitle}
@@ -725,12 +740,21 @@ export default function Academic() {
                 >
                   Add chapter
                 </button>
-              </div>
+              </div>}
               <ul className="border border-gray-200 rounded-lg divide-y divide-gray-200">
                 {curriculumEditor.chapters.map((ch: any, idx: number) => (
                   <li key={ch.id} className="flex items-center justify-between px-4 py-3 gap-2">
-                    <span className="font-medium flex-1">{idx + 1}. {ch.title}</span>
-                    <div className="flex items-center gap-1">
+                    <label className="font-medium flex-1 flex items-center gap-3">
+                      <input
+                        type="checkbox"
+                        className="rounded border-gray-300"
+                        checked={!!ch.completedAt}
+                        disabled={completeChapterMutation.isPending}
+                        onChange={(e) => completeChapterMutation.mutate({ id: ch.id, completed: e.target.checked })}
+                      />
+                      {idx + 1}. {ch.title}
+                    </label>
+                    {canManageAcademicSetup() && <div className="flex items-center gap-1">
                       <button
                         type="button"
                         title="Move up"
@@ -778,12 +802,12 @@ export default function Academic() {
                         <Trash2 className="w-4 h-4" />
                         Remove
                       </button>
-                    </div>
+                    </div>}
                   </li>
                 ))}
               </ul>
               {curriculumEditor.chapters.length === 0 && (
-                <p className="text-gray-500 text-sm py-4">No chapters yet. Add one above.</p>
+                <p className="text-gray-500 text-sm py-4">No chapters yet.</p>
               )}
             </div>
           </div>

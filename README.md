@@ -265,7 +265,7 @@ The system uses Prisma ORM with PostgreSQL. Key models include:
 
 - SMS/WhatsApp integration
 - Online payment gateway integration
-- Mobile app (React Native)
+- Push notifications in the Android/iOS apps (the apps themselves: see `MOBILE_APPS.md`)
 - Advanced analytics and reporting
 - Document management system
 - Video conferencing integration

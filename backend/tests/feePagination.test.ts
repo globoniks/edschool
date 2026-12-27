@@ -80,6 +80,6 @@ describe('getPayments pagination', () => {
 
   it('always scopes an admin query to their own school', async () => {
     const { findArgs } = await call({ limit: '5' });
-    expect(findArgs.where.student).toEqual({ schoolId: 'school-1' });
+    expect(findArgs.where.student.AND).toContainEqual({ schoolId: 'school-1' });
   });
 });

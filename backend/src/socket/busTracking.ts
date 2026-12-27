@@ -1,6 +1,8 @@
 import { Server } from 'socket.io';
 import { AuthSocket } from './index.js';
 import { prisma } from '../lib/prisma.js';
+import { z } from 'zod';
+import { canFollowBus } from '../utils/accessScope.js';
 import { sendBusNearNotification } from '../utils/busNotifications.js';
 
 interface LiveLocation {
@@ -13,6 +15,8 @@ interface LiveLocation {
   timestamp: number;
   driverId: string;
   schoolId: string;
+  /** Sent over HTTP by the driver app, so its web socket closing says nothing about the bus. */
+  viaHttp: boolean;
 }
 
 const liveLocations = new Map<string, LiveLocation>();
@@ -30,7 +34,7 @@ const pendingWrites: Array<{
 
 let batchTimer: ReturnType<typeof setInterval> | null = null;
 
-function haversineDistance(
+export function haversineDistance(
   lat1: number,
   lon1: number,
   lat2: number,
@@ -47,7 +51,7 @@ function haversineDistance(
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-async function flushPendingWrites() {
+export async function flushPendingWrites() {
   if (pendingWrites.length === 0) return;
   const batch = pendingWrites.splice(0, pendingWrites.length);
   try {
@@ -67,97 +71,170 @@ export function getAllLiveLocations(schoolId: string): LiveLocation[] {
   );
 }
 
+interface ActiveTrip {
+  id: string;
+  busId: string;
+  routeId: string;
+  driverId: string;
+  stops: { id: string; name: string; latitude: number; longitude: number }[];
+  /** Stops parents have already been told about on this trip. */
+  notified: Set<string>;
+}
+
+const activeTrips = new Map<string, ActiveTrip>();
+
+/** The trip, if it is in progress and really this driver's. Looked up once, then cached until it ends. */
+async function activeTripOf(driverId: string, tripId: string, busId: string): Promise<ActiveTrip | null> {
+  const cached = activeTrips.get(tripId);
+  if (cached) return cached.driverId === driverId && cached.busId === busId ? cached : null;
+
+  const trip = await prisma.trip.findFirst({
+    where: { id: tripId, busId, driverId, status: 'IN_PROGRESS' },
+    select: { id: true, busId: true, routeId: true, route: { select: { stops: { orderBy: { orderIndex: 'asc' } } } } },
+  });
+  if (!trip) return null;
+  const active = {
+    id: trip.id,
+    busId: trip.busId,
+    routeId: trip.routeId,
+    driverId,
+    stops: trip.route.stops,
+    notified: new Set<string>(),
+  };
+  activeTrips.set(tripId, active);
+  return active;
+}
+
+let server: Server | null = null;
+
+/** Called when a trip ends, so the bus disappears from maps at once. */
+export function finishTrip(tripId: string, busId: string) {
+  activeTrips.delete(tripId);
+  const loc = liveLocations.get(busId);
+  if (loc?.tripId === tripId) {
+    liveLocations.delete(busId);
+    announceOffline(busId, loc.schoolId);
+  }
+}
+
+function announceOffline(busId: string, schoolId?: string) {
+  const rooms = [`bus:${busId}`, ...(schoolId ? [`school-buses:${schoolId}`] : [])];
+  server?.to(rooms).emit('bus:offline', { busId });
+}
+
+const locationUpdate = z.object({
+  busId: z.string(),
+  tripId: z.string(),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  speed: z.number().min(0).max(300).nullish(),
+  heading: z.number().min(0).max(360).nullish(),
+});
+
+const publicView = ({ driverId, schoolId, viaHttp, ...loc }: LiveLocation) => loc;
+
+/**
+ * Record and broadcast one position from a driver. False when it is malformed
+ * or does not belong to a trip this driver has in progress.
+ */
+export async function recordDriverPosition(
+  user: { id: string; schoolId: string },
+  data: unknown,
+  { viaHttp }: { viaHttp: boolean },
+): Promise<boolean> {
+  const parsed = locationUpdate.safeParse(data);
+  if (!parsed.success) return false;
+  const { busId, tripId, latitude, longitude } = parsed.data;
+
+  const trip = await activeTripOf(user.id, tripId, busId);
+  if (!trip) return false;
+
+  const position = {
+    busId,
+    tripId,
+    latitude,
+    longitude,
+    speed: parsed.data.speed ?? null,
+    heading: parsed.data.heading ?? null,
+  };
+  const loc: LiveLocation = {
+    ...position,
+    timestamp: Date.now(),
+    driverId: user.id,
+    schoolId: user.schoolId,
+    viaHttp,
+  };
+  liveLocations.set(busId, loc);
+  pendingWrites.push({ ...position, recordedAt: new Date() });
+
+  if (server) {
+    server.to([`bus:${busId}`, `school-buses:${user.schoolId}`]).emit('bus:location', publicView(loc));
+    checkStopProximity(server, trip, loc);
+  }
+  return true;
+}
+
+/** Long enough to ride out a tunnel, short enough that a dead phone isn't shown as a live bus. */
+const STALE_AFTER_MS = 60_000;
+
+/** HTTP has no disconnect event, so a bus sent that way goes offline by falling silent. */
+export function dropStaleLocations(now = Date.now()) {
+  for (const [busId, loc] of liveLocations.entries()) {
+    if (loc.viaHttp && now - loc.timestamp > STALE_AFTER_MS) {
+      liveLocations.delete(busId);
+      announceOffline(busId, loc.schoolId);
+    }
+  }
+}
+
 export function setupBusTracking(io: Server) {
+  server = io;
   if (!batchTimer) {
-    batchTimer = setInterval(flushPendingWrites, BATCH_INTERVAL_MS);
+    batchTimer = setInterval(() => {
+      dropStaleLocations();
+      void flushPendingWrites();
+    }, BATCH_INTERVAL_MS);
   }
 
   io.on('connection', (socket: AuthSocket) => {
     const user = socket.user!;
 
-    socket.on('driver:location-update', async (data: {
-      busId: string;
-      tripId: string;
-      latitude: number;
-      longitude: number;
-      speed?: number;
-      heading?: number;
-    }) => {
+    /** Socket handlers have no error middleware, and a rejected promise here would stop the server. */
+    const guarded = <T>(handler: (arg: T) => Promise<void>) => (arg: T) => {
+      handler(arg).catch((err) => console.error('[socket] handler failed', err));
+    };
+
+    socket.on('driver:location-update', guarded(async (data: unknown) => {
       if (user.role !== 'DRIVER') return;
+      await recordDriverPosition(user, data, { viaHttp: false });
+    }));
 
-      const loc: LiveLocation = {
-        busId: data.busId,
-        tripId: data.tripId,
-        latitude: data.latitude,
-        longitude: data.longitude,
-        speed: data.speed ?? null,
-        heading: data.heading ?? null,
-        timestamp: Date.now(),
-        driverId: user.id,
-        schoolId: user.schoolId,
-      };
-
-      liveLocations.set(data.busId, loc);
-
-      pendingWrites.push({
-        tripId: data.tripId,
-        busId: data.busId,
-        latitude: data.latitude,
-        longitude: data.longitude,
-        speed: data.speed ?? null,
-        heading: data.heading ?? null,
-        recordedAt: new Date(),
-      });
-
-      const locationPayload = {
-        busId: data.busId,
-        tripId: data.tripId,
-        latitude: data.latitude,
-        longitude: data.longitude,
-        speed: data.speed ?? null,
-        heading: data.heading ?? null,
-        timestamp: loc.timestamp,
-      };
-
-      io.to(`bus:${data.busId}`).emit('bus:location', locationPayload);
-      io.to(`school-buses:${user.schoolId}`).emit('bus:location', locationPayload);
-
-      // Check proximity to stops (async, fire-and-forget)
-      checkStopProximity(io, data.busId, data.tripId, data.latitude, data.longitude).catch(() => {});
-    });
-
-    socket.on('subscribe:bus', (busId: string) => {
+    socket.on('subscribe:bus', guarded(async (busId: unknown) => {
+      if (typeof busId !== 'string' || !(await canFollowBus(user, busId))) return;
       socket.join(`bus:${busId}`);
       const loc = liveLocations.get(busId);
-      if (loc) {
-        socket.emit('bus:location', {
-          busId: loc.busId,
-          tripId: loc.tripId,
-          latitude: loc.latitude,
-          longitude: loc.longitude,
-          speed: loc.speed,
-          heading: loc.heading,
-          timestamp: loc.timestamp,
-        });
-      }
-    });
+      if (loc) socket.emit('bus:location', publicView(loc));
+    }));
 
-    socket.on('unsubscribe:bus', (busId: string) => {
-      socket.leave(`bus:${busId}`);
+    socket.on('unsubscribe:bus', (busId: unknown) => {
+      if (typeof busId === 'string') socket.leave(`bus:${busId}`);
     });
 
     socket.on('subscribe:school-buses', () => {
-      socket.join(`school-buses:${user.schoolId}`);
+      const allowed =
+        user.role === 'SUPER_ADMIN' ||
+        user.role === 'SCHOOL_ADMIN' ||
+        (user.role === 'SUB_ADMIN' &&
+          ['manageTransport', 'viewBusTracking'].some((p) => user.permissions?.includes(p)));
+      if (allowed) socket.join(`school-buses:${user.schoolId}`);
     });
 
     socket.on('disconnect', () => {
-      if (user.role === 'DRIVER') {
-        for (const [busId, loc] of liveLocations.entries()) {
-          if (loc.driverId === user.id) {
-            liveLocations.delete(busId);
-            io.to(`bus:${busId}`).emit('bus:offline', { busId });
-            break;
-          }
+      if (user.role !== 'DRIVER') return;
+      for (const [busId, loc] of liveLocations.entries()) {
+        if (loc.driverId === user.id && !loc.viaHttp) {
+          liveLocations.delete(busId);
+          announceOffline(busId, loc.schoolId);
         }
       }
     });
@@ -165,50 +242,24 @@ export function setupBusTracking(io: Server) {
 }
 
 const PROXIMITY_THRESHOLD_KM = 0.5;
-const notifiedStops = new Map<string, Set<string>>();
+/** Used for estimates while the bus is standing or the phone reports no speed. */
+const TYPICAL_SPEED_KMH = 30;
 
-async function checkStopProximity(
-  io: Server,
-  busId: string,
-  tripId: string,
-  lat: number,
-  lng: number,
-) {
-  const trip = await prisma.trip.findUnique({
-    where: { id: tripId },
-    select: {
-      routeId: true,
-      route: {
-        select: {
-          stops: { orderBy: { orderIndex: 'asc' } },
-        },
-      },
-    },
-  });
+function checkStopProximity(io: Server, trip: ActiveTrip, loc: LiveLocation) {
+  for (const stop of trip.stops) {
+    if (trip.notified.has(stop.id)) continue;
+    const dist = haversineDistance(loc.latitude, loc.longitude, stop.latitude, stop.longitude);
+    if (dist > PROXIMITY_THRESHOLD_KM) continue;
 
-  if (!trip?.route?.stops?.length) return;
-
-  const key = tripId;
-  if (!notifiedStops.has(key)) notifiedStops.set(key, new Set());
-  const notified = notifiedStops.get(key)!;
-
-  for (const stop of trip.route.stops) {
-    if (notified.has(stop.id)) continue;
-    const dist = haversineDistance(lat, lng, stop.latitude, stop.longitude);
-    if (dist <= PROXIMITY_THRESHOLD_KM) {
-      notified.add(stop.id);
-      const speed = liveLocations.get(busId)?.speed ?? 30;
-      const etaMinutes = speed > 0 ? Math.round((dist / speed) * 60) : 0;
-
-      io.to(`bus:${busId}`).emit('bus:near-stop', {
-        busId,
-        stopId: stop.id,
-        stopName: stop.name,
-        distanceKm: Math.round(dist * 100) / 100,
-        etaMinutes,
-      });
-
-      sendBusNearNotification(busId, stop.name, etaMinutes).catch(() => {});
-    }
+    trip.notified.add(stop.id);
+    const etaMinutes = Math.round((dist / Math.max(loc.speed ?? 0, TYPICAL_SPEED_KMH / 3)) * 60);
+    io.to(`bus:${trip.busId}`).emit('bus:near-stop', {
+      busId: trip.busId,
+      stopId: stop.id,
+      stopName: stop.name,
+      distanceKm: Math.round(dist * 100) / 100,
+      etaMinutes,
+    });
+    void sendBusNearNotification(trip.busId, trip.routeId, stop.name, etaMinutes);
   }
 }

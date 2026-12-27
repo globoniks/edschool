@@ -50,7 +50,8 @@ export function usePermissions() {
   };
 
   const canEnterExamMarks = (): boolean => {
-    return hasPermission('enterMarks') || hasPermission('hodEnterExamMarks') || hasPermission('manageAcademic');
+    // As the server decides it: sub-admins set up exams but do not enter marks.
+    return role !== 'SUB_ADMIN' && (hasPermission('enterMarks') || hasPermission('hodEnterExamMarks'));
   };
 
   const canManageStudents = (): boolean => {

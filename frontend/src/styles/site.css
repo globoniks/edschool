@@ -1,0 +1,97 @@
+/*
+ * Public pages. The look is a school attendance register: white paper, pale
+ * blue rules, a red margin line, ink-blue writing.
+ */
+.site {
+  --rule: #d3def3;
+  --margin: #d92d4a;
+  --turmeric: #ffc83d;
+  font-family: Mukta, system-ui, sans-serif;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  color: #2b3157;
+  background: #fff;
+}
+.site :is(h1, h2, h3, .site-display) {
+  font-family: 'Anek Latin', system-ui, sans-serif;
+  color: #000666;
+  letter-spacing: -0.02em;
+}
+.site h1,
+.site h2 { font-stretch: 88%; font-weight: 700; line-height: 1.02; text-wrap: balance; }
+.site .on-ink :is(h1, h2, h3) { color: #fff; }
+.site p { text-wrap: pretty; }
+.site :is(a, button, summary, input):focus-visible {
+  outline: 3px solid #3949ab;
+  outline-offset: 3px;
+}
+.site .on-ink :is(a, button, summary):focus-visible { outline-color: var(--turmeric); }
+
+.site-ruled {
+  background-image: linear-gradient(to bottom, transparent calc(100% - 1px), var(--rule) 0);
+  background-size: 100% 2.75rem;
+}
+
+/* No specificity, so that utilities such as `hidden` still win. */
+:where(.site-cta) { display: inline-flex; }
+/* The app colours every link blue; here links take the colour of their text. */
+:where(.site) a,
+:where(.site) a:hover:not(.site-cta) { color: inherit; }
+.site-cta {
+  align-items: center;
+  justify-content: center;
+  min-height: 3rem;
+  padding: 0.5rem 1.5rem;
+  border-radius: 0.375rem;
+  font-weight: 700;
+  background: #000666;
+  color: #fff;
+  transition: background-color 150ms;
+}
+.site-cta:hover { background: #283593; }
+.site-cta.is-turmeric { background: var(--turmeric); color: #000666; }
+.site-cta.is-turmeric:hover { background: #ffd96f; }
+.site-cta.is-plain { background: #fff; color: #000666; box-shadow: inset 0 0 0 2px #000666; }
+.site-cta.is-plain:hover { background: #eef0fb; }
+
+.site-shot { border: 1px solid #b9c6e6; background: #fff; box-shadow: 0 24px 48px -24px rgb(0 6 102 / 0.35); }
+
+/* The margin line that runs down the day. */
+.site-day { position: relative; }
+@media (min-width: 768px) {
+  .site-day::before {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    left: 8.5rem;
+    width: 2px;
+    background: var(--margin);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .site-rise { animation: site-rise 600ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+  .site-rise-late { animation-delay: 140ms; }
+  @keyframes site-rise { from { opacity: 0; transform: translateY(1.5rem); } }
+}
+
+/* Policies */
+.policy :is(p, ul, table) { margin-top: 0.875rem; }
+.policy h2 { margin-top: 2.75rem; font-size: 1.625rem; line-height: 1.15; }
+.policy h3 { margin-top: 1.5rem; font-size: 1.1875rem; font-weight: 700; }
+.policy ul { list-style: disc; padding-left: 1.25rem; }
+.policy li { margin-top: 0.375rem; }
+.policy a { color: #283593; text-decoration: underline; text-underline-offset: 3px; }
+.policy table { width: 100%; border-collapse: collapse; font-size: 1rem; }
+.policy :is(th, td) { padding: 0.625rem 1rem 0.625rem 0; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: top; }
+.policy th { color: #000666; font-weight: 700; }
+@media (max-width: 639px) {
+  .policy thead { position: absolute; clip-path: inset(50%); }
+  .policy :is(tr, td) { display: block; }
+  .policy tr { padding: 0.625rem 0; border-bottom: 1px solid var(--rule); }
+  .policy td { padding: 0; border: 0; }
+  .policy td:first-child { font-weight: 700; color: #000666; }
+}
+@media print {
+  .site :is(header, footer, .site-noprint) { display: none; }
+}

@@ -15,6 +15,10 @@ import SearchBar from '../components/SearchBar';
 import FilterPanel from '../components/FilterPanel';
 import ImageUpload from '../components/ImageUpload';
 import ConfirmDialog from '../components/ConfirmDialog';
+import { saveFile } from '../utils/saveFile';
+import { assetUrl } from '../lib/platform';
+import ParentLinks from '../components/ParentLinks';
+import { formatDay, todayISO } from '../utils/dates';
 
 export default function Students() {
   const [search, setSearch] = useState('');
@@ -53,7 +57,7 @@ export default function Students() {
     email: '',
     address: '',
     classId: '',
-    admissionDate: new Date().toISOString().split('T')[0],
+    admissionDate: todayISO(),
   });
 
   const { data, isLoading } = useQuery({
@@ -92,7 +96,7 @@ export default function Students() {
       showSuccess('Student updated successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to update student');
+      showError(error?.message || 'Failed to update student');
     },
   });
 
@@ -108,7 +112,7 @@ export default function Students() {
       email: '',
       address: '',
       classId: '',
-      admissionDate: new Date().toISOString().split('T')[0],
+      admissionDate: todayISO(),
     });
     setSelectedPhoto(null);
   };
@@ -126,7 +130,7 @@ export default function Students() {
         email: studentDetail.email || '',
         address: studentDetail.address || '',
         classId: studentDetail.classId || studentDetail.class?.id || '',
-        admissionDate: studentDetail.admissionDate ? new Date(studentDetail.admissionDate).toISOString().split('T')[0] : new Date().toISOString().split('T')[0],
+        admissionDate: studentDetail.admissionDate ? new Date(studentDetail.admissionDate).toISOString().split('T')[0] : todayISO(),
       });
       setSelectedPhoto(studentDetail.photo || null);
     }
@@ -141,7 +145,7 @@ export default function Students() {
       showSuccess('Student created successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to create student');
+      showError(error?.message || 'Failed to create student');
     },
   });
 
@@ -158,7 +162,7 @@ export default function Students() {
       }
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Bulk create failed');
+      showError(error?.message || 'Bulk create failed');
     },
   });
 
@@ -178,9 +182,18 @@ export default function Students() {
       }
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'CSV import failed');
+      showError(error?.message || 'CSV import failed');
       setImportPending(false);
     },
+  });
+
+  const reactivateMutation = useMutation({
+    mutationFn: (id: string) => api.patch(`/students/${id}`, { isActive: true }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['students'] });
+      showSuccess('Student reactivated');
+    },
+    onError: (error: any) => showError(error?.message || 'Failed to reactivate the student'),
   });
 
   const deleteStudentMutation = useMutation({
@@ -191,7 +204,7 @@ export default function Students() {
       showSuccess('Student deactivated successfully');
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to delete student');
+      showError(error?.message || 'Failed to deactivate the student');
     },
   });
 
@@ -206,7 +219,7 @@ export default function Students() {
       showSuccess(`${selectedStudents.length} student(s) deactivated successfully`);
     },
     onError: (error: any) => {
-      showError(error.response?.data?.message || 'Failed to delete students');
+      showError(error?.message || 'Failed to deactivate the students');
     },
   });
 
@@ -241,7 +254,7 @@ export default function Students() {
         <div className="flex items-center gap-3">
           {student.photo && (
             <img
-              src={student.photo}
+              src={assetUrl(student.photo)}
               alt={`${student.firstName} ${student.lastName}`}
               className="w-10 h-10 rounded-full object-cover"
             />
@@ -287,18 +300,25 @@ export default function Students() {
             >
               Edit
             </button>
-            <button
-              onClick={() => setDeleteConfirm({ id: student.id, name: `${student.firstName} ${student.lastName}` })}
-              className="text-red-600 hover:text-red-700 text-sm"
-            >
-              Delete
-            </button>
+            {student.isActive ? (
+              <button
+                onClick={() => setDeleteConfirm({ id: student.id, name: `${student.firstName} ${student.lastName}` })}
+                className="text-red-600 hover:text-red-700 text-sm"
+              >
+                Deactivate
+              </button>
+            ) : (
+              <button onClick={() => reactivateMutation.mutate(student.id)} className="text-green-700 hover:text-green-800 text-sm">
+                Reactivate
+              </button>
+            )}
           </div>
         ) : (
           <span className="text-xs text-gray-500">Read only</span>
         )
       ),
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mutate is stable
   ], [canManageStudents]);
 
   const filterOptions = useMemo(() => [
@@ -338,9 +358,7 @@ export default function Students() {
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold text-gray-900">Students</h1>
           <p className="text-sm sm:text-base text-gray-600 mt-2">
-            {canManageStudents()
-              ? 'Manage all students in your school'
-              : 'View your student profile and basic details'}
+            {canManageStudents() ? 'Manage all students in your school' : 'Students in the classes you teach'}
           </p>
         </div>
         {canManageStudents() && (
@@ -357,16 +375,10 @@ export default function Students() {
                   const response = await api.get(`/export/students?${params.toString()}`, {
                     responseType: 'blob',
                   });
-                  const url = window.URL.createObjectURL(new Blob([response.data]));
-                  const link = document.createElement('a');
-                  link.href = url;
-                  link.setAttribute('download', `students_${Date.now()}.csv`);
-                  document.body.appendChild(link);
-                  link.click();
-                  link.remove();
+                  await saveFile(new Blob([response.data]), `students_${Date.now()}.csv`);
                   showSuccess('Students exported successfully');
                 } catch (error: any) {
-                  showError(error.response?.data?.message || 'Failed to export students');
+                  showError(error?.message || 'Failed to export students');
                 }
               }}
               className="btn btn-secondary flex items-center justify-center w-full sm:w-auto"
@@ -438,17 +450,10 @@ export default function Students() {
                     const response = await api.get(`/export/students?${params.toString()}`, {
                       responseType: 'blob',
                     });
-                    const url = window.URL.createObjectURL(new Blob([response.data]));
-                    const link = document.createElement('a');
-                    link.href = url;
-                    link.setAttribute('download', `students_selected_${Date.now()}.csv`);
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    window.URL.revokeObjectURL(url);
+                    await saveFile(new Blob([response.data]), `students_selected_${Date.now()}.csv`);
                     showSuccess('Selected students exported successfully');
                   } catch (error: any) {
-                    showError(error.response?.data?.message || 'Failed to export selected students');
+                    showError(error?.message || 'Failed to export selected students');
                   }
                 }}
                 className="btn btn-secondary text-sm"
@@ -459,7 +464,7 @@ export default function Students() {
                 onClick={() => setBulkDeleteConfirm(true)}
                 className="btn btn-danger text-sm"
               >
-                Delete Selected
+                Deactivate Selected
               </button>
               <button
                 onClick={() => setSelectedStudents([])}
@@ -512,9 +517,9 @@ export default function Students() {
           isOpen={!!deleteConfirm}
           onClose={() => setDeleteConfirm(null)}
           onConfirm={() => deleteStudentMutation.mutate(deleteConfirm.id)}
-          title="Delete Student"
-          message={`Are you sure you want to deactivate ${deleteConfirm.name}? This action cannot be undone.`}
-          confirmText="Delete"
+          title="Deactivate student"
+          message={`${deleteConfirm.name} will be removed from class lists. Records are kept, and you can reactivate them later.`}
+          confirmText="Deactivate"
           variant="danger"
           isLoading={deleteStudentMutation.isPending}
         />
@@ -525,9 +530,9 @@ export default function Students() {
           isOpen={bulkDeleteConfirm}
           onClose={() => setBulkDeleteConfirm(false)}
           onConfirm={() => bulkDeleteMutation.mutate(selectedStudents.map((s) => s.id))}
-          title="Delete Selected Students"
-          message={`Are you sure you want to deactivate ${selectedStudents.length} student(s)? This action cannot be undone.`}
-          confirmText="Delete All"
+          title="Deactivate selected students"
+          message={`${selectedStudents.length} student(s) will be removed from class lists. You can reactivate them later.`}
+          confirmText="Deactivate all"
           variant="danger"
           isLoading={bulkDeleteMutation.isPending}
         />
@@ -699,7 +704,7 @@ export default function Students() {
                 <div className="space-y-4">
                   <div className="flex items-start gap-4">
                     {studentDetail.photo && (
-                      <img src={studentDetail.photo} alt="" className="w-20 h-20 rounded-full object-cover" />
+                      <img src={assetUrl(studentDetail.photo)} alt="" className="w-20 h-20 rounded-full object-cover" />
                     )}
                     <div>
                       <h3 className="text-lg font-semibold">{studentDetail.firstName} {studentDetail.lastName}</h3>
@@ -711,24 +716,15 @@ export default function Students() {
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-4 text-sm">
-                    <p><span className="text-gray-600">DOB:</span> {studentDetail.dateOfBirth ? new Date(studentDetail.dateOfBirth).toLocaleDateString() : '—'}</p>
+                    <p><span className="text-gray-600">DOB:</span> {formatDay(studentDetail.dateOfBirth)}</p>
                     <p><span className="text-gray-600">Gender:</span> {studentDetail.gender || '—'}</p>
                     <p><span className="text-gray-600">Email:</span> {studentDetail.email || '—'}</p>
                     <p><span className="text-gray-600">Phone:</span> {studentDetail.phone || '—'}</p>
                     <p><span className="text-gray-600">Blood Group:</span> {studentDetail.bloodGroup || '—'}</p>
-                    <p><span className="text-gray-600">Admission Date:</span> {studentDetail.admissionDate ? new Date(studentDetail.admissionDate).toLocaleDateString() : '—'}</p>
+                    <p><span className="text-gray-600">Admission Date:</span> {formatDay(studentDetail.admissionDate)}</p>
                   </div>
                   {studentDetail.address && <p className="text-sm"><span className="text-gray-600">Address:</span> {studentDetail.address}</p>}
-                  {studentDetail.parents?.length > 0 && (
-                    <div>
-                      <h4 className="font-medium text-gray-900 mb-2">Parents / Guardians</h4>
-                      <ul className="text-sm text-gray-600 space-y-1">
-                        {studentDetail.parents.map((p: any) => (
-                          <li key={p.parentId}>{p.parent?.firstName} {p.parent?.lastName} {p.parent?.email && `(${p.parent.email})`}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
+                  <ParentLinks student={studentDetail} />
                   <div className="flex gap-2 pt-4 border-t">
                     <button onClick={() => { setViewStudentId(null); setEditStudentId(viewStudentId); }} className="btn btn-primary">
                       Edit Student

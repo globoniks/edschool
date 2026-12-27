@@ -91,12 +91,24 @@ Paste this (replace with your actual database credentials):
 
 ```env
 DATABASE_URL="postgresql://edschool_user:root@localhost:5432/edschool_db?schema=public"
-JWT_SECRET="change-this-to-a-random-32-character-secret-key"
+JWT_SECRET=""
 JWT_EXPIRES_IN="7d"
 PORT=3001
 NODE_ENV=production
-CORS_ORIGIN=""
+CORS_ORIGIN="https://your-domain.com"
+
+# Only for the first seed (Step 6). Remove them afterwards.
+SEED_ADMIN_EMAIL="you@your-domain.com"
+SEED_ADMIN_PASSWORD="at least 12 characters"
+SEED_SCHOOL_NAME="Your School"
+SEED_SCHOOL_CODE="SCHOOL1"
 ```
+
+Fill in `JWT_SECRET` with the output of
+`node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`.
+The server refuses to start in production without a real one.
+
+Optional settings (school time zone, upload folder, push notifications, Razorpay, MSG91) are described in `backend/.env.example`.
 
 Save: `Ctrl+X`, then `Y`, then `Enter`
 
@@ -110,7 +122,9 @@ nano .env
 Paste this:
 
 ```env
-VITE_API_URL=""
+# App at the root of its own domain: leave empty.
+# App under https://your-domain.com/edschool (Step 10): use "/edschool/api".
+VITE_API_URL="/edschool/api"
 ```
 
 Save: `Ctrl+X`, then `Y`, then `Enter`
@@ -137,16 +151,8 @@ npm run prisma:migrate
 npm run prisma:seed
 ```
 
-**Important:** `npx prisma db seed` creates the initial test users. Without it, **no one can log in** (including `schooladmin@school.com`). The seed creates users such as:
-
-| Email | Password | Role |
-|-------|----------|------|
-| schooladmin@school.com | password123 | School Admin |
-| superadmin@school.com | password123 | Super Admin |
-| parent@school.com | password123 | Parent |
-| transport@school.com | password123 | Transport Manager |
-
-(Others are listed at the end of the seed output.)
+**Important:** run the seed once, on the first install. With `NODE_ENV=production` it creates one school and one
+super admin from the `SEED_*` settings, who must choose a new password at first sign-in. It creates no demo accounts.
 
 ---
 
@@ -157,9 +163,9 @@ npm run prisma:seed
 cd /var/www/edschool/backend
 npm run build
 
-# Build frontend
+# Build frontend (under /edschool; at the root of a domain leave VITE_BASE_PATH out)
 cd /var/www/edschool/frontend
-npm run build
+VITE_BASE_PATH=/edschool/ npm run build
 ```
 
 ---
@@ -217,9 +223,10 @@ sudo nano /etc/nginx/sites-available/default
         index index.html;
     }
     
-    # EdSchool API - subdirectory
-    location /edschool/api {
-        rewrite ^/edschool/api/(.*) /api/$1 break;
+    # EdSchool API, uploaded files and live bus tracking (websocket)
+    location ~ ^/edschool/(api|uploads|socket\.io)/ {
+        client_max_body_size 20M;
+        rewrite ^/edschool/(.*) /$1 break;
         proxy_pass http://localhost:3001;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
@@ -300,7 +307,7 @@ Or from another directory:
 ./scripts/update-vps.sh /var/www/edschool
 ```
 
-The script: pulls latest code, installs deps, runs Prisma generate + migrate, builds backend and frontend, and restarts PM2.
+The script pulls the latest code, installs dependencies, builds the backend, stops if the settings are unsafe, saves a database backup in `~/edschool-backups`, runs the migrations, builds the frontend and restarts PM2. It does not back up the uploads folder. Delete backups older than 90 days: the privacy policy promises that.
 
 **Option B – Manual steps**
 
@@ -318,16 +325,15 @@ npm install
 cd backend && npm install && cd ..
 cd frontend && npm install && cd ..
 
-# 2. Backend: Prisma (schema + migrations + seed)
+# 2. Backend: Prisma (schema + migrations). Back up the database first: pg_dump edschool_db > backup.sql
 cd backend
 npx prisma generate
 npx prisma migrate deploy
-npx prisma db seed
 cd ..
 
 # 3. Build backend and frontend
 cd backend && npm run build && cd ..
-cd frontend && npm run build && cd ..
+cd frontend && VITE_BASE_PATH=/edschool/ npm run build && cd ..
 
 # 4. Restart the backend
 pm2 restart edschool-backend
@@ -338,14 +344,16 @@ pm2 restart edschool-backend
 ```bash
 cd /var/www/edschool && \
 npm install && cd backend && npm install && cd ../frontend && npm install && cd .. && \
-cd backend && npx prisma generate && npx prisma migrate deploy && npx prisma db seed && cd .. && \
-cd backend && npm run build && cd ../frontend && npm run build && cd .. && \
+cd backend && npx prisma generate && npx prisma migrate deploy && cd .. && \
+cd backend && npm run build && cd ../frontend && VITE_BASE_PATH=/edschool/ npm run build && cd .. && \
 pm2 restart edschool-backend
 ```
 
-- **Login after deploy:** `schooladmin@school.com` / `password123` (and other seed users).
+- Do not run the seed again after the first install.
+- **Back up** the database and the uploads folder (`/var/www/edschool/uploads`, or `UPLOAD_DIR`).
+- If the app is at the root of a domain, leave out `VITE_BASE_PATH=/edschool/`.
 - **Migrations must be in the repo:** The folder `backend/prisma/migrations/` is no longer in `.gitignore`. Commit and push it so the VPS gets migrations and `migrate deploy` can run. If you already had migrations ignored, do a one-time: `git add backend/prisma/migrations/ && git commit -m "Track prisma migrations for deploy" && git push`.
-- If **migrate deploy** says "no pending migrations", that’s fine — then run **seed**.
+- If **migrate deploy** says "no pending migrations", that’s fine.
 - If **seed** still fails with enum error (e.g. migrations weren’t on the server yet), use the one-time SQL fix in the Troubleshooting section below, then run **seed** again.
 
 ---

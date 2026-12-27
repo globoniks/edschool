@@ -3,12 +3,12 @@ import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
-import { randomBytes } from 'crypto';
 import { hashPassword } from '../utils/password.util.js';
 import { recordAudit } from '../utils/auditLog.js';
+import { generateTempPassword } from '../utils/tempPassword.js';
 
 const updateTagsSchema = z.object({
-  tagSlugs: z.array(z.string()).min(0),
+  tagSlugs: z.array(z.string()).transform((slugs) => [...new Set(slugs)]),
 });
 
 /** GET /api/users - list users for same school (SCHOOL_ADMIN / SUPER_ADMIN) */
@@ -89,7 +89,11 @@ export const updateUserTags = async (req: AuthRequest, res: Response, next: Next
     if (!targetUser) throw new AppError('User not found', 404);
 
     const tags = await prisma.tag.findMany({
-      where: { slug: { in: body.tagSlugs } },
+      // Global tags, or ones belonging to the user's own school.
+      where: {
+        slug: { in: body.tagSlugs },
+        OR: [{ schoolId: null }, { schoolId: targetUser.schoolId }],
+      },
       select: { id: true, type: true },
     });
     if (tags.length !== body.tagSlugs.length) {
@@ -134,24 +138,6 @@ export const updateUserTags = async (req: AuthRequest, res: Response, next: Next
   } catch (error) {
     next(error);
   }
-};
-
-/**
- * Generate a readable temporary password.
- *
- * Uses a crypto RNG (not Math.random) and an alphabet with the characters that
- * get misread over the phone removed — 0/O, 1/l/I — because an admin normally
- * reads this out to a parent.
- */
-const TEMP_PASSWORD_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
-
-const generateTempPassword = (length = 12): string => {
-  const bytes = randomBytes(length);
-  let out = '';
-  for (let i = 0; i < length; i++) {
-    out += TEMP_PASSWORD_ALPHABET[bytes[i] % TEMP_PASSWORD_ALPHABET.length];
-  }
-  return out;
 };
 
 /**
@@ -205,6 +191,43 @@ export const resetUserPassword = async (req: AuthRequest, res: Response, next: N
       email: target.email,
       temporaryPassword: tempPassword,
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * PATCH /api/users/:id/active — suspend or restore an account.
+ *
+ * `authenticate` checks isActive on every request, so this ends live sessions
+ * immediately.
+ */
+export const setUserActive = async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const { isActive } = z.object({ isActive: z.boolean() }).parse(req.body);
+    const actor = req.user!;
+    if (req.params.id === actor.id) throw new AppError('You cannot suspend your own account', 400);
+
+    const target = await prisma.user.findFirst({
+      where: {
+        id: req.params.id,
+        ...(actor.role !== 'SUPER_ADMIN' ? { schoolId: actor.schoolId } : {}),
+      },
+    });
+    if (!target) throw new AppError('User not found', 404);
+    if (target.role === 'SUPER_ADMIN' && actor.role !== 'SUPER_ADMIN') {
+      throw new AppError('Only a super admin can change a super admin account', 403);
+    }
+
+    await prisma.user.update({ where: { id: target.id }, data: { isActive } });
+    await recordAudit(req, {
+      action: isActive ? 'user.activated' : 'user.deactivated',
+      entity: 'User',
+      entityId: target.id,
+      summary: `${isActive ? 'Restored' : 'Suspended'} the account ${target.email}`,
+      schoolId: target.schoolId,
+    });
+    res.json({ id: target.id, isActive });
   } catch (error) {
     next(error);
   }

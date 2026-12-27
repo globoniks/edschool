@@ -8,6 +8,8 @@ import LoadingSpinner from '../../components/LoadingSpinner';
 import EmptyState from '../../components/EmptyState';
 import { useToast } from '../../components/ToastProvider';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
+import { saveFile } from '../../utils/saveFile';
+import { formatDay } from '../../utils/dates';
 
 export default function ParentAcademicPerformance() {
   const { user } = useAuthStore();
@@ -29,22 +31,23 @@ export default function ParentAcademicPerformance() {
 
   const { data: examMarks } = useQuery({
     queryKey: ['exam-marks', studentId],
-    queryFn: () => api.get(`/exams/marks?studentId=${studentId}`).then((res) => res.data).catch(() => []),
+    queryFn: () => api.get(`/exams/marks?studentId=${studentId}`).then((res) => res.data),
     enabled: !!studentId,
   });
 
-  const examIds = examMarks?.length
-    ? Array.from(new Set((examMarks as any[]).map((m) => m.exam?.id ?? m.examId).filter(Boolean)))
-    : [];
+  const examList: { id: string; name: string }[] = [
+    ...new Map(((examMarks ?? []) as any[]).filter((m) => m.exam).map((m) => [m.exam.id, m.exam])).values(),
+  ];
+  const [chosenExamId, setChosenExamId] = useState('');
+  const examId = examList.some((e) => e.id === chosenExamId) ? chosenExamId : examList[0]?.id;
 
   const handleDownloadReport = async () => {
-    if (!studentId || examIds.length === 0) {
+    if (!studentId || !examId) {
       showError('No exam data available to download report');
       return;
     }
     setDownloading(true);
     try {
-      const examId = examIds[0];
       const report = await api.get(`/exams/report-card/${studentId}/${examId}`).then((res) => res.data);
       const lines = [
         'Report Card',
@@ -59,17 +62,10 @@ export default function ParentAcademicPerformance() {
         `Result: ${report.summary?.isPass ? 'PASS' : 'FAIL'}`,
       ];
       const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.setAttribute('download', `report_card_${report.exam?.name?.replace(/\s+/g, '_') ?? examId}_${Date.now()}.txt`);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      await saveFile(blob, `report_card_${report.exam?.name?.replace(/\s+/g, '_') ?? examId}_${Date.now()}.txt`);
       showSuccess('Report card downloaded');
     } catch (err: any) {
-      showError(err.response?.data?.message || 'Failed to download report card');
+      showError(err?.message || 'Failed to download report card');
     } finally {
       setDownloading(false);
     }
@@ -83,7 +79,16 @@ export default function ParentAcademicPerformance() {
     );
   }
 
-  const exams = activeChild?.exams?.recent || [];
+  const exams = ((examMarks ?? []) as any[])
+    .filter((m) => m.maxMarks > 0)
+    .map((m) => ({
+      examName: m.exam?.name ?? 'Exam',
+      subject: m.subject?.name ?? 'Subject',
+      marksObtained: m.marksObtained,
+      maxMarks: m.maxMarks,
+      grade: m.grade,
+      date: m.exam?.endDate ?? m.createdAt,
+    }));
 
   // Calculate average percentage
   const avgPercentage = exams.length > 0
@@ -91,10 +96,11 @@ export default function ParentAcademicPerformance() {
     : 0;
 
   // Prepare chart data
-  const chartData = exams.map((exam: any) => ({
-    subject: exam.subject,
-    marks: Math.round((exam.marksObtained / exam.maxMarks) * 100),
-    grade: exam.grade || 'N/A',
+  const bySubject = new Map<string, number[]>();
+  exams.forEach((e) => bySubject.set(e.subject, [...(bySubject.get(e.subject) ?? []), (e.marksObtained / e.maxMarks) * 100]));
+  const chartData = [...bySubject].map(([subject, scores]) => ({
+    subject,
+    marks: Math.round(scores.reduce((a, b) => a + b, 0) / scores.length),
   }));
 
   return (
@@ -104,14 +110,21 @@ export default function ParentAcademicPerformance() {
           <h1 className="text-2xl font-bold text-gray-900">Academic Performance</h1>
           <p className="text-sm text-gray-600 mt-1">Track your child's academic progress</p>
         </div>
+        <div className="flex flex-wrap gap-2">
+        {examList.length > 1 && (
+          <select aria-label="Exam for the report" className="input w-auto" value={examId} onChange={(e) => setChosenExamId(e.target.value)}>
+            {examList.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
+          </select>
+        )}
         <button
           onClick={handleDownloadReport}
-          disabled={downloading || examIds.length === 0}
+          disabled={downloading || !examId}
           className="btn btn-secondary flex items-center gap-2"
         >
           <Download className="w-4 h-4" />
           {downloading ? 'Downloading…' : 'Download Report'}
         </button>
+        </div>
       </div>
 
       {/* Child selector */}
@@ -149,8 +162,8 @@ export default function ParentAcademicPerformance() {
         <div className="card">
           <div className="flex items-center justify-between">
             <div>
-              <p className="text-sm text-gray-600 mb-1">Exams Taken</p>
-              <p className="text-3xl font-bold text-gray-900">{exams.length}</p>
+              <p className="text-sm text-gray-600 mb-1">Exams taken</p>
+              <p className="text-3xl font-bold text-gray-900">{examList.length}</p>
             </div>
             <FileText className="w-8 h-8 text-primary-600" />
           </div>
@@ -170,7 +183,7 @@ export default function ParentAcademicPerformance() {
       {/* Performance Chart */}
       {chartData.length > 0 && (
         <div className="card mb-6">
-          <h2 className="text-lg font-semibold mb-4">Subject-wise Performance</h2>
+          <h2 className="text-lg font-semibold mb-4">Average by subject</h2>
           <ResponsiveContainer width="100%" height={300}>
             <BarChart data={chartData}>
               <CartesianGrid strokeDasharray="3 3" />
@@ -186,7 +199,7 @@ export default function ParentAcademicPerformance() {
 
       {/* Exam Results List */}
       <div className="card">
-        <h2 className="text-lg font-semibold mb-4">Recent Exam Results</h2>
+        <h2 className="text-lg font-semibold mb-4">Exam results</h2>
         {exams.length > 0 ? (
           <div className="space-y-3">
             {exams.map((exam: any, idx: number) => (
@@ -197,7 +210,7 @@ export default function ParentAcademicPerformance() {
                     <p className="text-sm text-gray-600">{exam.subject}</p>
                   </div>
                   <span className="text-xs text-gray-500">
-                    {new Date(exam.date).toLocaleDateString()}
+                    {formatDay(exam.date)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">

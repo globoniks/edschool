@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
+import { assertInSchool, hasAnyPermission, teacherIdOf } from '../utils/accessScope.js';
 
 const createCurriculumSchema = z.object({
   classId: z.string(),
@@ -63,8 +64,18 @@ export const getCurriculaByClass = async (req: AuthRequest, res: Response, next:
     });
     if (!class_) throw new AppError('Class not found', 404);
 
+    // A teacher sees the syllabus of the subjects they teach in this class.
+    let subjectId: { in: string[] } | undefined;
+    if (!hasAnyPermission(req, 'manageAcademic')) {
+      const taught = await prisma.classSubject.findMany({
+        where: { classId, teacherId: (await teacherIdOf(req)) ?? '' },
+        select: { subjectId: true },
+      });
+      subjectId = { in: taught.map((t) => t.subjectId) };
+    }
+
     const curricula = await prisma.curriculum.findMany({
-      where: { classId, schoolId },
+      where: { classId, schoolId, subjectId },
       include: {
         subject: { select: { id: true, name: true } },
         chapters: { orderBy: { order: 'asc' } },
@@ -142,6 +153,7 @@ export const updateCurriculum = async (req: AuthRequest, res: Response, next: Ne
       where: { id, schoolId },
     });
     if (!curriculum) throw new AppError('Curriculum not found', 404);
+    await assertInSchool(schoolId, body);
 
     const updated = await prisma.curriculum.update({
       where: { id },
@@ -225,6 +237,35 @@ export const updateChapter = async (req: AuthRequest, res: Response, next: NextF
       data: body,
     });
     res.json(updated);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** PATCH /api/curriculum/chapters/:id/completion - tick a chapter off; parents see the progress. */
+export const setChapterCompletion = async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const { completed } = z.object({ completed: z.boolean() }).parse(req.body);
+    const chapter = await prisma.curriculumChapter.findFirst({
+      where: { id: req.params.id, curriculum: { schoolId: req.user!.schoolId } },
+      include: { curriculum: true },
+    });
+    if (!chapter) throw new AppError('Chapter not found', 404);
+
+    if (!hasAnyPermission(req, 'manageAcademic')) {
+      const { classId, subjectId } = chapter.curriculum;
+      const teaches = await prisma.classSubject.findFirst({
+        where: { classId, subjectId, teacherId: (await teacherIdOf(req)) ?? '' },
+      });
+      if (!teaches) throw new AppError('You do not teach this subject to this class', 403);
+    }
+
+    res.json(
+      await prisma.curriculumChapter.update({
+        where: { id: chapter.id },
+        data: { completedAt: completed ? chapter.completedAt ?? new Date() : null },
+      })
+    );
   } catch (error) {
     next(error);
   }

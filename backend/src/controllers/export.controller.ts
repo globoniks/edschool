@@ -1,27 +1,62 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
+import type { Prisma } from '@prisma/client';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
-import { getParentAccessibleStudents, getTeacherAccessibleClasses } from '../utils/permissions.js';
+import { feeStudentScope, hasAnyPermission, studentScope, teacherIdOf } from '../utils/accessScope.js';
+import { recordAudit } from '../utils/auditLog.js';
+import { getTeacherAccessibleSubjects } from '../utils/permissions.js';
+import { queryDateRange, queryString } from '../utils/validation.js';
 
-// CSV Export utility
-const convertToCSV = (data: any[], headers: string[]): string => {
-  const rows = data.map((row) =>
-    headers.map((header) => {
-      const value = row[header] ?? '';
-      // Escape commas and quotes in CSV
-      if (typeof value === 'string' && (value.includes(',') || value.includes('"'))) {
-        return `"${value.replace(/"/g, '""')}"`;
-      }
-      return value;
-    })
-  );
-  return [headers.join(','), ...rows.map((row) => row.join(','))].join('\n');
+type Row = Record<string, string | number | null | undefined>;
+
+/**
+ * One CSV cell. Text starting with = + - or @ runs as a formula when the file is
+ * opened in Excel, and names here come from users, so it is quoted with an
+ * apostrophe. Plain numbers and phone numbers are left alone.
+ */
+export const csvCell = (value: Row[string]): string => {
+  if (value === null || value === undefined) return '';
+  let text = String(value);
+  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(text) && !/^[+-]?[\d\s().-]+$/.test(text)) {
+    text = `'${text}`;
+  }
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 };
 
-const MAX_EXPORT_STUDENTS = 5000;
-const MAX_EXPORT_TEACHERS = 2000;
-const MAX_EXPORT_FEE_PAYMENTS = 5000;
+/** The BOM makes Excel read names with accents or in Indian scripts correctly. */
+const toCSV = (headers: string[], rows: Row[]): string =>
+  '\uFEFF' + [headers, ...rows.map((r) => headers.map((h) => csvCell(r[h])))].map((r) => r.join(',')).join('\r\n');
+
+const day = (d: Date | null) => (d ? d.toISOString().slice(0, 10) : '');
+
+const MAX_ROWS = 5000;
+
+/** Sends the file, and records who took a copy of what. */
+async function sendCSV(req: AuthRequest, res: Response, name: string, headers: string[], rows: Row[], total: number) {
+  if (total > rows.length) {
+    res.setHeader('X-Export-Truncated', 'true');
+    res.setHeader('X-Export-Total', String(total));
+    res.setHeader('X-Export-Limit', String(MAX_ROWS));
+    rows = [{ [headers[0]]: `(Export limited to ${rows.length} of ${total} records. Use a filter for a smaller export.)` }, ...rows];
+  }
+  await recordAudit(req, {
+    action: 'data.exported',
+    entity: name,
+    summary: `Exported ${Math.min(total, MAX_ROWS)} ${name} record(s)`,
+  });
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${name.replace(/[^\w-]+/g, '_')}_${Date.now()}.csv"`);
+  res.send(toCSV(headers, rows));
+}
+
+function requireCSV(req: AuthRequest) {
+  if ((req.query.format ?? 'csv') !== 'csv') throw new AppError('Unsupported format. Use csv', 400);
+}
+
+/** `?id=a&id=b` or `?id=a`. */
+const idList = (value: unknown): string[] =>
+  (Array.isArray(value) ? value : [value]).filter((v): v is string => typeof v === 'string' && v !== '');
 
 export const exportStudents = async (
   req: AuthRequest,
@@ -29,125 +64,55 @@ export const exportStudents = async (
   next: NextFunction
 ) => {
   try {
-    const schoolId = req.user!.schoolId;
-    const { classId, search, format = 'csv', studentId } = req.query;
-    const studentIds = Array.isArray(studentId) ? studentId : studentId ? [studentId] : null;
+    requireCSV(req);
+    const ids = idList(req.query.studentId);
+    const classId = queryString(req.query.classId);
+    const gender = queryString(req.query.gender);
+    const status = queryString(req.query.status);
+    const search = queryString(req.query.search);
 
-    const where: any = { schoolId };
-
-    // Optional: export only selected student IDs (admin use)
-    if (studentIds?.length) {
-      where.id = { in: studentIds as string[] };
-    }
-
-    // Apply role-based filtering
-    if (req.user!.role === 'STUDENT') {
-      const me = await prisma.student.findFirst({
-        where: { userId: req.user!.id, schoolId },
-        select: { id: true },
-      });
-      if (!me) {
-        throw new AppError('Student not found', 404);
-      }
-      where.id = me.id;
-    } else if (req.user!.role === 'PARENT') {
-      const parent = await prisma.parent.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (parent) {
-        const accessibleStudentIds = await getParentAccessibleStudents(parent.id);
-        where.id = { in: accessibleStudentIds };
-      } else {
-        where.id = { in: [] };
-      }
-    } else if (req.user!.role === 'TEACHER') {
-      const teacher = await prisma.teacher.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (teacher) {
-        const accessibleClassIds = await getTeacherAccessibleClasses(teacher.id);
-        where.classId = { in: accessibleClassIds };
-      } else {
-        where.classId = { in: [] };
-      }
-    }
-
-    if (classId) {
-      where.classId = classId as string;
-    }
-
-    if (search) {
-      where.OR = [
-        { firstName: { contains: search as string, mode: 'insensitive' } },
-        { lastName: { contains: search as string, mode: 'insensitive' } },
-        { admissionNumber: { contains: search as string, mode: 'insensitive' } },
-      ];
-    }
+    const where: Prisma.StudentWhereInput = {
+      AND: [
+        await studentScope(req),
+        {
+          ...(ids.length > 0 && { id: { in: ids } }),
+          ...(classId && { classId }),
+          ...(gender && { gender }),
+          ...((status === 'active' || status === 'inactive') && { isActive: status === 'active' }),
+          ...(search && {
+            OR: [
+              { firstName: { contains: search, mode: 'insensitive' } },
+              { lastName: { contains: search, mode: 'insensitive' } },
+              { admissionNumber: { contains: search, mode: 'insensitive' } },
+            ],
+          }),
+        },
+      ],
+    };
 
     const [students, total] = await Promise.all([
-      prisma.student.findMany({
-        where,
-        include: { class: true },
-        orderBy: { createdAt: 'desc' },
-        take: MAX_EXPORT_STUDENTS,
-      }),
+      prisma.student.findMany({ where, include: { class: true }, orderBy: { createdAt: 'desc' }, take: MAX_ROWS }),
       prisma.student.count({ where }),
     ]);
 
-    const exportTruncated = total > MAX_EXPORT_STUDENTS;
-    if (exportTruncated && format === 'csv') {
-      res.setHeader('X-Export-Truncated', 'true');
-      res.setHeader('X-Export-Total', total.toString());
-      res.setHeader('X-Export-Limit', MAX_EXPORT_STUDENTS.toString());
-    }
-
-    if (format === 'csv') {
-      const csvData = students.map((s) => ({
+    await sendCSV(
+      req, res, 'students',
+      ['Admission Number', 'First Name', 'Last Name', 'Class', 'Section', 'Date of Birth', 'Gender', 'Email', 'Phone', 'Status', 'Admission Date'],
+      students.map((s) => ({
         'Admission Number': s.admissionNumber,
         'First Name': s.firstName,
         'Last Name': s.lastName,
-        'Class': s.class?.name || 'N/A',
-        'Gender': s.gender || 'N/A',
-        'Email': s.email || 'N/A',
-        'Phone': s.phone || 'N/A',
+        'Class': s.class?.name,
+        'Section': s.class?.section,
+        'Date of Birth': day(s.dateOfBirth),
+        'Gender': s.gender,
+        'Email': s.email,
+        'Phone': s.phone,
         'Status': s.isActive ? 'Active' : 'Inactive',
-        'Admission Date': s.admissionDate.toISOString().split('T')[0],
-      }));
-
-      const headers = [
-        'Admission Number',
-        'First Name',
-        'Last Name',
-        'Class',
-        'Gender',
-        'Email',
-        'Phone',
-        'Status',
-        'Admission Date',
-      ];
-      if (exportTruncated) {
-        csvData.unshift({
-          'Admission Number': `(Export limited to ${MAX_EXPORT_STUDENTS} of ${total} records. Use class or search filter for smaller exports.)`,
-          'First Name': '',
-          'Last Name': '',
-          'Class': '',
-          'Gender': '',
-          'Email': '',
-          'Phone': '',
-          'Status': '',
-          'Admission Date': '',
-        });
-      }
-      const csv = convertToCSV(csvData, headers);
-
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename=students_${Date.now()}.csv`);
-      res.send(csv);
-    } else {
-      next(new AppError('Unsupported format. Use csv', 400));
-    }
+        'Admission Date': day(s.admissionDate),
+      })),
+      total
+    );
   } catch (error) {
     next(error);
   }
@@ -159,82 +124,49 @@ export const exportTeachers = async (
   next: NextFunction
 ) => {
   try {
-    const schoolId = req.user!.schoolId;
-    const { search, format = 'csv', teacherId } = req.query;
-    const teacherIds = Array.isArray(teacherId) ? teacherId : teacherId ? [teacherId] : null;
-
-    const where: any = { schoolId };
-
-    if (teacherIds?.length) {
-      where.id = { in: teacherIds as string[] };
+    if (!hasAnyPermission(req, 'manageHR', 'manageTeachers', 'manageStaff')) {
+      throw new AppError('Insufficient permissions', 403);
     }
+    requireCSV(req);
+    const ids = idList(req.query.teacherId);
+    const qualification = queryString(req.query.qualification);
+    const status = queryString(req.query.status);
+    const search = queryString(req.query.search);
 
-    if (search) {
-      where.OR = [
-        { firstName: { contains: search as string, mode: 'insensitive' } },
-        { lastName: { contains: search as string, mode: 'insensitive' } },
-        { employeeId: { contains: search as string, mode: 'insensitive' } },
-      ];
-    }
-
-    const [teachers, totalTeachers] = await Promise.all([
-      prisma.teacher.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        take: MAX_EXPORT_TEACHERS,
+    const where: Prisma.TeacherWhereInput = {
+      schoolId: req.user!.schoolId,
+      ...(ids.length > 0 && { id: { in: ids } }),
+      ...(qualification && { qualification: { contains: qualification, mode: 'insensitive' } }),
+      ...((status === 'active' || status === 'inactive') && { isActive: status === 'active' }),
+      ...(search && {
+        OR: [
+          { firstName: { contains: search, mode: 'insensitive' } },
+          { lastName: { contains: search, mode: 'insensitive' } },
+          { employeeId: { contains: search, mode: 'insensitive' } },
+        ],
       }),
+    };
+
+    const [teachers, total] = await Promise.all([
+      prisma.teacher.findMany({ where, orderBy: { createdAt: 'desc' }, take: MAX_ROWS }),
       prisma.teacher.count({ where }),
     ]);
 
-    const teachersTruncated = totalTeachers > MAX_EXPORT_TEACHERS;
-    if (teachersTruncated && format === 'csv') {
-      res.setHeader('X-Export-Truncated', 'true');
-      res.setHeader('X-Export-Total', totalTeachers.toString());
-      res.setHeader('X-Export-Limit', MAX_EXPORT_TEACHERS.toString());
-    }
-
-    if (format === 'csv') {
-      const csvData = teachers.map((t) => ({
+    await sendCSV(
+      req, res, 'teachers',
+      ['Employee ID', 'First Name', 'Last Name', 'Email', 'Phone', 'Qualification', 'Experience (years)', 'Status'],
+      teachers.map((t) => ({
         'Employee ID': t.employeeId,
         'First Name': t.firstName,
         'Last Name': t.lastName,
-        'Email': t.email || 'N/A',
-        'Phone': t.phone || 'N/A',
-        'Qualification': t.qualification || 'N/A',
-        'Experience': `${t.experience || 0} years`,
+        'Email': t.email,
+        'Phone': t.phone,
+        'Qualification': t.qualification,
+        'Experience (years)': t.experience ?? 0,
         'Status': t.isActive ? 'Active' : 'Inactive',
-      }));
-
-      const teacherHeaders = [
-        'Employee ID',
-        'First Name',
-        'Last Name',
-        'Email',
-        'Phone',
-        'Qualification',
-        'Experience',
-        'Status',
-      ];
-      if (teachersTruncated) {
-        csvData.unshift({
-          'Employee ID': `(Export limited to ${MAX_EXPORT_TEACHERS} of ${totalTeachers} records. Use search filter for smaller exports.)`,
-          'First Name': '',
-          'Last Name': '',
-          'Email': '',
-          'Phone': '',
-          'Qualification': '',
-          'Experience': '',
-          'Status': '',
-        });
-      }
-      const csv = convertToCSV(csvData, teacherHeaders);
-
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename=teachers_${Date.now()}.csv`);
-      res.send(csv);
-    } else {
-      next(new AppError('Unsupported format. Use csv', 400));
-    }
+      })),
+      total
+    );
   } catch (error) {
     next(error);
   }
@@ -246,57 +178,55 @@ export const exportExams = async (
   next: NextFunction
 ) => {
   try {
-    const schoolId = req.user!.schoolId;
-    const { examId, format = 'csv' } = req.query;
-
+    if (req.user!.role === 'PARENT' || req.user!.role === 'DRIVER') {
+      throw new AppError('Insufficient permissions', 403);
+    }
+    requireCSV(req);
+    const examId = queryString(req.query.examId);
     if (!examId) {
       throw new AppError('Exam ID is required', 400);
     }
 
     const exam = await prisma.exam.findFirst({
-      where: { id: examId as string, schoolId },
-      include: {
-        marks: {
-          take: MAX_EXPORT_FEE_PAYMENTS, // cap marks rows for large schools
-          include: {
-            student: true,
-            subject: true,
-          },
-        },
-      },
+      where: { id: examId, schoolId: req.user!.schoolId },
     });
-
     if (!exam) {
       throw new AppError('Exam not found', 404);
     }
 
-    if (format === 'csv') {
-      const csvData = exam.marks.map((mark) => ({
-        'Student Name': `${mark.student.firstName} ${mark.student.lastName}`,
-        'Admission Number': mark.student.admissionNumber,
-        'Subject': mark.subject.name,
-        'Marks Obtained': mark.marksObtained,
-        'Total Marks': mark.maxMarks,
-        'Percentage': `${(mark.maxMarks > 0 ? (mark.marksObtained / mark.maxMarks) * 100 : 0).toFixed(2)}%`,
-        'Grade': mark.grade || 'N/A',
-      }));
+    // Teachers export what they can see on screen: their classes, their subjects.
+    const teacherId = req.user!.role === 'TEACHER' ? await teacherIdOf(req) : null;
+    const where: Prisma.ExamMarkWhereInput = {
+      examId,
+      student: await studentScope(req),
+      ...(req.user!.role === 'TEACHER' && {
+        subjectId: { in: teacherId ? await getTeacherAccessibleSubjects(teacherId) : [] },
+      }),
+    };
+    const [marks, total] = await Promise.all([
+      prisma.examMark.findMany({
+        where,
+        include: { student: true, subject: true },
+        orderBy: [{ student: { admissionNumber: 'asc' } }, { subject: { name: 'asc' } }],
+        take: MAX_ROWS,
+      }),
+      prisma.examMark.count({ where }),
+    ]);
 
-      const csv = convertToCSV(csvData, [
-        'Student Name',
-        'Admission Number',
-        'Subject',
-        'Marks Obtained',
-        'Total Marks',
-        'Percentage',
-        'Grade',
-      ]);
-
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename=exam_${exam.name.replace(/\s+/g, '_')}_${Date.now()}.csv`);
-      res.send(csv);
-    } else {
-      next(new AppError('Unsupported format. Use csv', 400));
-    }
+    await sendCSV(
+      req, res, `exam ${exam.name}`,
+      ['Student Name', 'Admission Number', 'Subject', 'Marks Obtained', 'Total Marks', 'Percentage', 'Grade'],
+      marks.map((m) => ({
+        'Student Name': `${m.student.firstName} ${m.student.lastName}`,
+        'Admission Number': m.student.admissionNumber,
+        'Subject': m.subject.name,
+        'Marks Obtained': m.marksObtained,
+        'Total Marks': m.maxMarks,
+        'Percentage': m.maxMarks > 0 ? ((m.marksObtained / m.maxMarks) * 100).toFixed(2) : '',
+        'Grade': m.grade,
+      })),
+      total
+    );
   } catch (error) {
     next(error);
   }
@@ -308,85 +238,49 @@ export const exportFees = async (
   next: NextFunction
 ) => {
   try {
-    const schoolId = req.user!.schoolId;
-    const { studentId, format = 'csv' } = req.query;
+    requireCSV(req);
+    const studentId = queryString(req.query.studentId);
+    const dueDate = queryDateRange(req.query.startDate, req.query.endDate);
 
-    const where: any = { schoolId };
+    const where: Prisma.FeePaymentWhereInput = {
+      student: { AND: [await feeStudentScope(req), studentId ? { id: studentId } : {}] },
+      ...(dueDate && { dueDate }),
+    };
 
-    if (studentId) {
-      where.studentId = studentId as string;
-    }
-
-    const [payments, totalPayments] = await Promise.all([
+    const [payments, total] = await Promise.all([
       prisma.feePayment.findMany({
         where,
-        include: {
-          student: true,
-          feeStructure: true,
-        },
+        include: { student: true, feeStructure: true },
         orderBy: { createdAt: 'desc' },
-        take: MAX_EXPORT_FEE_PAYMENTS,
+        take: MAX_ROWS,
       }),
       prisma.feePayment.count({ where }),
     ]);
 
-    const paymentsTruncated = totalPayments > MAX_EXPORT_FEE_PAYMENTS;
-    if (paymentsTruncated && format === 'csv') {
-      res.setHeader('X-Export-Truncated', 'true');
-      res.setHeader('X-Export-Total', totalPayments.toString());
-      res.setHeader('X-Export-Limit', MAX_EXPORT_FEE_PAYMENTS.toString());
-    }
-
-    if (format === 'csv') {
-      const csvData: Array<Record<string, string | number>> = payments.map((p) => ({
+    await sendCSV(
+      req, res, 'fee_payments',
+      ['Receipt Number', 'Student Name', 'Admission Number', 'Fee', 'Fee Type', 'Amount', 'Discount', 'Scholarship', 'Payable', 'Paid', 'Balance', 'Status', 'Due Date', 'Payment Method', 'Transaction ID', 'Payment Date'],
+      payments.map((p) => ({
+        'Receipt Number': p.receiptNumber,
         'Student Name': `${p.student.firstName} ${p.student.lastName}`,
         'Admission Number': p.student.admissionNumber,
+        'Fee': p.feeStructure.name,
         'Fee Type': p.feeStructure.type,
         'Amount': p.amount,
-        'Discount': p.discount || 0,
-        'Scholarship': p.scholarship || 0,
-        'Total Paid': p.amount - (p.discount || 0) - (p.scholarship || 0),
-        'Payment Method': p.paymentMethod ?? 'N/A',
-        'Transaction ID': p.transactionId || 'N/A',
-        'Payment Date': p.paymentDate ? p.paymentDate.toISOString().split('T')[0] : 'N/A',
-      }));
-
-      const paymentHeaders = [
-        'Student Name',
-        'Admission Number',
-        'Fee Type',
-        'Amount',
-        'Discount',
-        'Scholarship',
-        'Total Paid',
-        'Payment Method',
-        'Transaction ID',
-        'Payment Date',
-      ];
-      if (paymentsTruncated) {
-        csvData.unshift({
-          'Student Name': `(Export limited to ${MAX_EXPORT_FEE_PAYMENTS} of ${totalPayments} records. Use studentId or date filter for smaller exports.)`,
-          'Admission Number': '',
-          'Fee Type': '',
-          'Amount': '',
-          'Discount': '',
-          'Scholarship': '',
-          'Total Paid': '',
-          'Payment Method': '',
-          'Transaction ID': '',
-          'Payment Date': '',
-        });
-      }
-      const csv = convertToCSV(csvData, paymentHeaders);
-
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename=fee_payments_${Date.now()}.csv`);
-      res.send(csv);
-    } else {
-      next(new AppError('Unsupported format. Use csv', 400));
-    }
+        'Discount': p.discount,
+        'Scholarship': p.scholarship,
+        'Payable': p.finalAmount,
+        'Paid': p.amountPaid,
+        'Balance': Math.max(0, Math.round((p.finalAmount - p.amountPaid) * 100) / 100),
+        'Status': p.status,
+        'Due Date': day(p.dueDate),
+        'Payment Method': p.paymentMethod,
+        'Transaction ID': p.transactionId,
+        'Payment Date': day(p.paymentDate),
+      })),
+      total
+    );
   } catch (error) {
     next(error);
   }
 };
-

@@ -2,6 +2,7 @@ import { useId } from 'react';
 import { clsx } from 'clsx';
 import { useBrand } from '../hooks/useBrand';
 import { VENDOR_BRAND, type Brand } from '../lib/brand';
+import { assetUrl } from '../lib/platform';
 
 /**
  * Globoniks Schools brand mark — the "G" globe.
@@ -76,7 +77,7 @@ function BrandMark({ brand, className }: { brand: Brand; className?: string }) {
   if (!brand.logoUrl) return <LogoMark className={className} />;
   return (
     <img
-      src={brand.logoUrl}
+      src={assetUrl(brand.logoUrl)}
       alt={brand.name}
       className={clsx('shrink-0 rounded-xl object-contain', className)}
     />

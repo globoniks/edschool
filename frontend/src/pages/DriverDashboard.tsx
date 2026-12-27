@@ -20,6 +20,8 @@ import {
   ChevronDown,
   LocateFixed,
 } from 'lucide-react';
+import { isNativeApp } from '../lib/platform';
+import { openLocationSettings, sendPositionFromApp, trackLocation, type LocationProblem, type TrackedPosition } from '../lib/locationTracker';
 
 type BusRecord = {
   id: string;
@@ -59,10 +61,9 @@ export default function DriverDashboard() {
   const [selectedBusId, setSelectedBusId] = useState('');
   const [selectedRouteId, setSelectedRouteId] = useState('');
   const [showHistory, setShowHistory] = useState(false);
-  const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; speed: number | null; heading: number | null } | null>(null);
-  const watchIdRef = useRef<number | null>(null);
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const lastPositionRef = useRef<GeolocationPosition | null>(null);
+  const [currentPos, setCurrentPos] = useState<TrackedPosition | null>(null);
+  const [gpsProblem, setGpsProblem] = useState<LocationProblem | null>(null);
+  const stopTrackingRef = useRef<(() => void) | null>(null);
 
   const { data: buses = [], isLoading: busesLoading } = useQuery<BusRecord[]>({
     queryKey: ['driver-buses'],
@@ -87,7 +88,7 @@ export default function DriverDashboard() {
       queryClient.invalidateQueries({ queryKey: ['active-trip'] });
       showSuccess('Trip started! GPS sharing is now active.');
     },
-    onError: (e: any) => showError(e.response?.data?.error || 'Failed to start trip'),
+    onError: (e: any) => showError(e?.message || 'Failed to start trip'),
   });
 
   const endTripMutation = useMutation({
@@ -98,57 +99,54 @@ export default function DriverDashboard() {
       queryClient.invalidateQueries({ queryKey: ['trip-history'] });
       showSuccess('Trip ended. GPS sharing stopped.');
     },
-    onError: (e: any) => showError(e.response?.data?.error || 'Failed to end trip'),
+    onError: (e: any) => showError(e?.message || 'Failed to end trip'),
   });
 
   const startGPSTracking = useCallback(
     (trip: TripRecord) => {
-      if (!navigator.geolocation) {
-        showError('GPS not available on this device');
-        return;
-      }
+      let latest: TrackedPosition | null = null;
+      let lastSentAt = 0;
 
-      watchIdRef.current = navigator.geolocation.watchPosition(
-        (pos) => {
-          lastPositionRef.current = pos;
-          setCurrentPos({
-            lat: pos.coords.latitude,
-            lng: pos.coords.longitude,
-            speed: pos.coords.speed ? pos.coords.speed * 3.6 : null,
-            heading: pos.coords.heading,
-          });
-        },
-        (err) => console.error('GPS error:', err),
-        { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 },
-      );
-
-      intervalRef.current = setInterval(() => {
-        const pos = lastPositionRef.current;
-        if (!pos) return;
-        sendLocationUpdate({
+      const send = () => {
+        if (!latest) return;
+        lastSentAt = Date.now();
+        const update = {
           busId: trip.busId,
           tripId: trip.id,
-          latitude: pos.coords.latitude,
-          longitude: pos.coords.longitude,
-          speed: pos.coords.speed ? pos.coords.speed * 3.6 : undefined,
-          heading: pos.coords.heading ?? undefined,
-        });
-      }, LOCATION_INTERVAL_MS);
+          latitude: latest.lat,
+          longitude: latest.lng,
+          speed: latest.speed ?? undefined,
+          heading: latest.heading ?? undefined,
+        };
+        if (isNativeApp) sendPositionFromApp(update);
+        else sendLocationUpdate(update);
+      };
+
+      const stopWatching = trackLocation((position) => {
+        latest = position;
+        setCurrentPos(position);
+        setGpsProblem(null);
+        // Timers are throttled once the app is in the background, but position
+        // updates still arrive, so in the apps they drive the sending.
+        if (isNativeApp && Date.now() - lastSentAt >= LOCATION_INTERVAL_MS) send();
+      }, setGpsProblem);
+
+      // A browser reports nothing while the bus stands still; resend on a timer.
+      const timer = isNativeApp ? null : setInterval(send, LOCATION_INTERVAL_MS);
+
+      stopTrackingRef.current = () => {
+        stopWatching();
+        if (timer) clearInterval(timer);
+      };
     },
-    [sendLocationUpdate, showError],
+    [sendLocationUpdate],
   );
 
   const stopGPSTracking = useCallback(() => {
-    if (watchIdRef.current !== null) {
-      navigator.geolocation.clearWatch(watchIdRef.current);
-      watchIdRef.current = null;
-    }
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
-    lastPositionRef.current = null;
+    stopTrackingRef.current?.();
+    stopTrackingRef.current = null;
     setCurrentPos(null);
+    setGpsProblem(null);
   }, []);
 
   useEffect(() => {
@@ -254,20 +252,40 @@ export default function DriverDashboard() {
                 </div>
               </div>
 
-              <div className="p-2.5 bg-green-50 rounded-lg mb-4 space-y-1">
-                <div className="flex items-center gap-2">
-                  <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse flex-shrink-0" />
-                  <span className="text-xs font-medium text-green-700">
-                    GPS active &middot; Sharing every {LOCATION_INTERVAL_MS / 1000}s
-                    {currentPos?.speed ? ` &middot; ${Math.round(currentPos.speed)} km/h` : ''}
-                  </span>
-                </div>
-                {currentPos && (
-                  <p className="text-[10px] text-green-600 pl-4 font-mono">
-                    {currentPos.lat.toFixed(6)}, {currentPos.lng.toFixed(6)}
+              {gpsProblem ? (
+                <div className="p-3 bg-red-50 rounded-lg mb-4 text-sm text-red-700" role="alert">
+                  <p className="font-semibold">The bus location is not being shared</p>
+                  <p className="mt-0.5">
+                    {gpsProblem === 'denied'
+                      ? 'Allow location access for this app so parents can see the bus.'
+                      : 'Turn on location (GPS) on this device.'}
                   </p>
-                )}
-              </div>
+                  {isNativeApp && (
+                    <button
+                      type="button"
+                      onClick={() => openLocationSettings()}
+                      className="mt-2 min-h-[2.75rem] font-semibold underline"
+                    >
+                      Open settings
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="p-2.5 bg-green-50 rounded-lg mb-4 space-y-1">
+                  <div className="flex items-center gap-2">
+                    <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse flex-shrink-0" />
+                    <span className="text-xs font-medium text-green-700">
+                      {currentPos ? `GPS active · Sharing every ${LOCATION_INTERVAL_MS / 1000}s` : 'Finding GPS position…'}
+                      {currentPos?.speed ? ` · ${Math.round(currentPos.speed)} km/h` : ''}
+                    </span>
+                  </div>
+                  {currentPos && (
+                    <p className="text-[10px] text-green-600 pl-4 font-mono">
+                      {currentPos.lat.toFixed(6)}, {currentPos.lng.toFixed(6)}
+                    </p>
+                  )}
+                </div>
+              )}
 
               <button
                 type="button"

@@ -10,7 +10,7 @@ JWT_SECRET="change-this-to-a-random-32-character-secret-key"
 JWT_EXPIRES_IN="7d"
 PORT=3001
 NODE_ENV=production
-CORS_ORIGIN=""
+CORS_ORIGIN="https://your-domain.com"
 ```
 
 **Important:**
@@ -26,7 +26,8 @@ Create `frontend/.env` with the following content:
 VITE_API_URL=""
 ```
 
-**Note:** Leave empty for subdirectory deployment (recommended). The frontend will use relative paths `/api`.
+**Note:** Leave empty when the app is at the root of a domain. Under a sub-path set it to e.g. `/edschool/api`
+and build with `VITE_BASE_PATH=/edschool/`.
 
 ---
 

@@ -37,8 +37,8 @@ export default function AIAssistant({
   const location = useLocation();
 
   const positionClasses = {
-    'bottom-right': 'bottom-4 right-4',
-    'bottom-left': 'bottom-4 left-4',
+    'bottom-right': 'bottom-[calc(6rem+env(safe-area-inset-bottom))] md:bottom-4 right-4',
+    'bottom-left': 'bottom-[calc(6rem+env(safe-area-inset-bottom))] md:bottom-4 left-4',
     'top-right': 'top-4 right-4',
     'top-left': 'top-4 left-4',
   };

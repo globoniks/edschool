@@ -4,6 +4,8 @@ import api from '../lib/api';
 import { Calendar as CalendarIcon, Plus, X, Trash2 } from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
 import { usePermissions } from '../hooks/usePermissions';
+import { useToast } from '../components/ToastProvider';
+import { formatDay, todayISO } from '../utils/dates';
 
 interface Holiday {
   id: string;
@@ -23,6 +25,7 @@ export default function Holidays() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [viewMode, setViewMode] = useState<'calendar' | 'list'>('calendar');
   const queryClient = useQueryClient();
+  const { showSuccess, showError } = useToast();
 
   const { data: holidays, isLoading } = useQuery({
     queryKey: ['holidays', month, year],
@@ -38,7 +41,9 @@ export default function Holidays() {
     mutationFn: (id: string) => api.delete(`/holidays/${id}`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['holidays'] });
+      showSuccess('Holiday deleted');
     },
+    onError: (error: Error) => showError(error.message),
   });
 
   const monthLabel = new Date(year, month - 1, 1).toLocaleString('default', { 
@@ -72,12 +77,7 @@ export default function Holidays() {
   // Get holidays for a specific date
   const getHolidaysForDate = (date: Date) => {
     if (!holidays) return [];
-    return holidays.filter((h: Holiday) => {
-      const holidayDate = new Date(h.date);
-      return holidayDate.getDate() === date.getDate() &&
-             holidayDate.getMonth() === date.getMonth() &&
-             holidayDate.getFullYear() === date.getFullYear();
-    });
+    return holidays.filter((h: Holiday) => h.date.slice(0, 10) === todayISO(date));
   };
 
   const isToday = (date: Date) => {
@@ -260,7 +260,7 @@ export default function Holidays() {
                       <p className="text-sm text-gray-600 mt-1">{holiday.description}</p>
                     )}
                     <p className="text-xs text-gray-500 mt-1">
-                      {new Date(holiday.date).toLocaleDateString()} ·{' '}
+                      {formatDay(holiday.date)} ·{' '}
                       {holiday.isFullDay ? 'Full day' : 'Partial day'}
                     </p>
                   </div>
@@ -431,7 +431,7 @@ function AddHolidayModal({ onClose, onSuccess }: { onClose: () => void; onSucces
 
           {createMutation.isError && (
             <p className="text-red-600 text-sm">
-              Error creating holiday. Please try again.
+              {createMutation.error.message}
             </p>
           )}
         </form>

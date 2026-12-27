@@ -8,6 +8,7 @@ coverage/
 
 # Production
 dist/
+dist-native/
 build/
 
 # Environment variables
@@ -16,6 +17,7 @@ build/
 .env.development.local
 .env.test.local
 .env.production.local
+.env.native.local
 
 # Logs
 npm-debug.log*

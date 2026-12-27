@@ -1,6 +1,7 @@
 import { useState, useRef } from 'react';
 import { Upload, X, Loader2 } from 'lucide-react';
 import { clsx } from 'clsx';
+import { assetUrl } from '../lib/platform';
 
 interface ImageUploadProps {
   onUpload: (file: File) => Promise<string>; // Returns image URL
@@ -90,7 +91,7 @@ export default function ImageUpload({
               )}
             >
               <img
-                src={preview}
+                src={assetUrl(preview)}
                 alt="Preview"
                 className="w-full h-full object-cover"
               />

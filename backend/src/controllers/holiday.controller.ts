@@ -1,13 +1,15 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
+import { HolidayType, type Prisma } from '@prisma/client';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
+import { monthRange, queryDateRange, queryEnum, zDay, zText } from '../utils/validation.js';
 
 const createHolidaySchema = z.object({
-  title: z.string(),
-  description: z.string().optional(),
-  date: z.string().transform((str) => new Date(str)),
+  title: z.string().trim().min(1),
+  description: zText,
+  date: zDay,
   type: z.enum(['HOLIDAY', 'EXAM_EVENT', 'OTHER']).optional(),
   isFullDay: z.boolean().optional(),
 });
@@ -43,29 +45,10 @@ export const getHolidays = async (
 ) => {
   try {
     const schoolId = req.user!.schoolId;
-    const { month, year, startDate, endDate, type } = req.query;
-
-    const where: any = { schoolId };
-
-    if (type) {
-      where.type = type as string;
-    }
-
-    if (startDate && endDate) {
-      where.date = {
-        gte: new Date(startDate as string),
-        lte: new Date(endDate as string),
-      };
-    } else if (month || year) {
-      const y = Number(year) || new Date().getFullYear();
-      const m = (Number(month) || new Date().getMonth() + 1) - 1;
-      const rangeStart = new Date(y, m, 1);
-      const rangeEnd = new Date(y, m + 1, 0);
-      where.date = {
-        gte: rangeStart,
-        lte: rangeEnd,
-      };
-    }
+    const { month, year, startDate, endDate } = req.query;
+    const type = queryEnum(req.query.type, HolidayType);
+    const date = queryDateRange(startDate, endDate) ?? (month || year ? monthRange(month, year) : undefined);
+    const where: Prisma.HolidayWhereInput = { schoolId, ...(type && { type }), ...(date && { date }) };
 
     const holidays = await prisma.holiday.findMany({
       where,

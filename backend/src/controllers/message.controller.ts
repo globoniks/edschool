@@ -1,93 +1,101 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
+import type { Prisma } from '@prisma/client';
 import { AppError } from '../middleware/errorHandler.js';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { appUrl, APP_ROUTES } from '../utils/appUrl.js';
-import { sendPushToUser } from '../utils/pushNotification.js';
-import { getTeacherAccessibleClasses } from '../utils/permissions.js';
+import { assertInSchool, taughtClassIds } from '../utils/accessScope.js';
+import { sendPushToUsers } from '../utils/pushNotification.js';
+import { zText } from '../utils/validation.js';
 
 const createMessageSchema = z.object({
-  receiverId: z.string(),
-  subject: z.string().optional(),
-  content: z.string(),
-  attachments: z.array(z.string()).optional(),
+  receiverId: z.string().min(1),
+  subject: zText,
+  content: z.string().trim().min(1).max(10_000),
+  attachments: z.array(z.string()).max(10).optional(),
 });
 
 const sendToClassSchema = z.object({
-  classId: z.string(),
-  subject: z.string().optional(),
-  content: z.string(),
+  classId: z.string().min(1),
+  subject: zText,
+  content: z.string().trim().min(1).max(10_000),
 });
 
-/** GET /messages/recipients - list users the current user can message (teachers + parents) */
+/** Parents and drivers write to staff; only staff can write to families. */
+const isStaff = (role: string) => role !== 'PARENT' && role !== 'DRIVER';
+
+/** Active accounts at the caller's school that the caller may write to. */
+const recipientWhere = (req: AuthRequest): Prisma.UserWhereInput => ({
+  schoolId: req.user!.schoolId,
+  isActive: true,
+  id: { not: req.user!.id },
+  ...(!isStaff(req.user!.role) && { role: { in: ['SCHOOL_ADMIN', 'SUB_ADMIN', 'TEACHER'] } }),
+});
+
+const ROLE_LABEL: Record<string, string> = {
+  SUPER_ADMIN: 'Admin',
+  SCHOOL_ADMIN: 'Admin',
+  SUB_ADMIN: 'Office',
+  TEACHER: 'Teacher',
+  PARENT: 'Parent',
+  DRIVER: 'Driver',
+};
+
+const person = {
+  id: true,
+  role: true,
+  email: true,
+  profile: { select: { firstName: true, lastName: true } },
+  teacher: { select: { firstName: true, lastName: true } },
+  parent: { select: { firstName: true, lastName: true } },
+} satisfies Prisma.UserSelect;
+
+/** The person's name, falling back to their role rather than exposing an email address. */
+const nameOf = (u: Prisma.UserGetPayload<{ select: typeof person }>) => {
+  const n = u.teacher ?? u.parent ?? u.profile;
+  return n ? `${n.firstName} ${n.lastName}`.trim() : ROLE_LABEL[u.role];
+};
+
+const preview = (m: { subject?: string | null; content: string }) => {
+  const text = m.subject || m.content;
+  return text.length > 80 ? `${text.slice(0, 80)}…` : text;
+};
+
+/** GET /messages/recipients - people the current user can message */
 export const getRecipients = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction
 ) => {
   try {
-    const schoolId = req.user!.schoolId;
-    const currentUserId = req.user!.id;
-    const role = req.user!.role;
-
-    const recipients: { userId: string; label: string; type: 'teacher' | 'parent' }[] = [];
-
-    // Teachers in school (exclude self)
-    const teachers = await prisma.teacher.findMany({
-      where: { schoolId, isActive: true },
-      include: { user: { select: { id: true } } },
-    });
-    for (const t of teachers) {
-      if (t.user?.id && t.user.id !== currentUserId) {
-        recipients.push({
-          userId: t.user.id,
-          label: `${t.firstName} ${t.lastName} (Teacher)`,
-          type: 'teacher',
-        });
-      }
-    }
-
-    // Parents in school (with User account) - parents of students in this school
-    const parents = await prisma.parent.findMany({
-      where: {
-        students: {
-          some: {
-            student: { schoolId },
-          },
-        },
-        userId: { not: null },
-      },
-      include: {
-        user: { select: { id: true } },
-        students: {
-          include: {
-            student: {
-              select: { firstName: true, lastName: true, class: { select: { name: true, section: true } } },
-            },
+    const users = await prisma.user.findMany({
+      where: recipientWhere(req),
+      select: {
+        ...person,
+        parent: {
+          select: {
+            firstName: true,
+            lastName: true,
+            students: { take: 2, select: { student: { select: { firstName: true, lastName: true } } } },
           },
         },
       },
+      take: 6000,
     });
 
-    const seenParentIds = new Set<string>();
-    for (const p of parents) {
-      if (!p.user?.id || p.user.id === currentUserId) continue;
-      if (seenParentIds.has(p.user.id)) continue;
-      seenParentIds.add(p.user.id);
-      const childNames = p.students
-        .slice(0, 2)
-        .map((ps) => ps.student.firstName + ' ' + ps.student.lastName)
-        .join(', ');
-      const suffix = childNames ? ` – ${childNames}` : '';
-      recipients.push({
-        userId: p.user.id,
-        label: `${p.firstName} ${p.lastName} (Parent)${suffix}`,
-        type: 'parent',
-      });
-    }
-
-    res.json(recipients);
+    res.json(
+      users
+        .map((u) => {
+          const children = u.parent?.students.map((s) => `${s.student.firstName} ${s.student.lastName}`).join(', ');
+          return {
+            userId: u.id,
+            label: `${nameOf(u)} (${ROLE_LABEL[u.role]})${children ? ` – ${children}` : ''}`,
+            type: ROLE_LABEL[u.role].toLowerCase(),
+          };
+        })
+        .sort((a, b) => a.label.localeCompare(b.label))
+    );
   } catch (error) {
     next(error);
   }
@@ -100,26 +108,13 @@ export const getRecipientClasses = async (
   next: NextFunction
 ) => {
   try {
-    const schoolId = req.user!.schoolId;
-    let classIds: string[] | null = null;
-
-    if (req.user!.role === 'TEACHER') {
-      const teacher = await prisma.teacher.findFirst({
-        where: { userId: req.user!.id },
-        select: { id: true },
-      });
-      if (teacher) {
-        classIds = await getTeacherAccessibleClasses(teacher.id);
-      }
+    if (!isStaff(req.user!.role)) {
+      return res.json([]);
     }
-
-    const where: { schoolId: string; id?: { in: string[] } } = { schoolId };
-    if (classIds !== null && classIds.length > 0) {
-      where.id = { in: classIds };
-    } else if (classIds !== null && classIds.length === 0) {
-      res.json([]);
-      return;
-    }
+    const where: Prisma.ClassWhereInput = {
+      schoolId: req.user!.schoolId,
+      ...(req.user!.role === 'TEACHER' && { id: { in: await taughtClassIds(req) } }),
+    };
 
     const classes = await prisma.class.findMany({
       where,
@@ -144,22 +139,16 @@ export const sendToClass = async (
     const senderId = req.user!.id;
     const schoolId = req.user!.schoolId;
 
-    // If teacher, restrict to their classes
-    if (req.user!.role === 'TEACHER') {
-      const teacher = await prisma.teacher.findFirst({
-        where: { userId: senderId },
-        select: { id: true },
-      });
-      if (teacher) {
-        const allowedClasses = await getTeacherAccessibleClasses(teacher.id);
-        if (!allowedClasses.includes(data.classId)) {
-          throw new AppError('You do not have access to this class', 403);
-        }
-      }
+    if (!isStaff(req.user!.role)) {
+      throw new AppError('Insufficient permissions', 403);
+    }
+    await assertInSchool(schoolId, { classId: data.classId });
+    if (req.user!.role === 'TEACHER' && !(await taughtClassIds(req)).includes(data.classId)) {
+      throw new AppError('You do not have access to this class', 403);
     }
 
     const studentsInClass = await prisma.student.findMany({
-      where: { classId: data.classId, schoolId },
+      where: { classId: data.classId, schoolId, isActive: true },
       select: { id: true },
     });
     const studentIds = studentsInClass.map((s) => s.id);
@@ -175,35 +164,26 @@ export const sendToClass = async (
       parentLinks.map((pl) => pl.parent.userId).filter((id): id is string => !!id)
     )];
     if (parentUserIds.length === 0) {
-      throw new AppError('No parents linked to students in this class', 400);
+      throw new AppError('No parents of this class have a login yet', 400);
     }
 
-    const created = await prisma.$transaction(
-      parentUserIds.map((receiverId) =>
-        prisma.message.create({
-          data: {
-            senderId,
-            receiverId,
-            subject: data.subject,
-            content: data.content,
-            attachments: [],
-          },
-        })
-      )
-    );
+    const created = await prisma.message.createMany({
+      data: parentUserIds.map((receiverId) => ({
+        senderId,
+        receiverId,
+        subject: data.subject,
+        content: data.content,
+        attachments: [],
+      })),
+    });
 
-    // Push to each parent (fire-and-forget)
-    try {
-      const payload = {
-        title: 'New Message (Class)',
-        body: (data.subject || data.content).slice(0, 80) + ((data.subject || data.content).length > 80 ? '…' : ''),
-        url: appUrl(APP_ROUTES.messages),
-      };
-      const { sendPushToUsers } = await import('../utils/pushNotification.js');
-      sendPushToUsers(parentUserIds, payload);
-    } catch (_) {}
+    void sendPushToUsers(parentUserIds, {
+      title: 'New Message (Class)',
+      body: preview(data),
+      url: appUrl(APP_ROUTES.messages),
+    });
 
-    res.status(201).json({ count: created.length, message: `Message sent to ${created.length} parent(s)` });
+    res.status(201).json({ count: created.count, message: `Message sent to ${created.count} parent(s)` });
   } catch (error) {
     next(error);
   }
@@ -218,6 +198,14 @@ export const sendMessage = async (
     const data = createMessageSchema.parse(req.body);
     const senderId = req.user!.id;
 
+    const receiver = await prisma.user.findFirst({
+      where: { AND: [recipientWhere(req), { id: data.receiverId }] },
+      select: { id: true },
+    });
+    if (!receiver) {
+      throw new AppError('Recipient not found', 404);
+    }
+
     const message = await prisma.message.create({
       data: {
         ...data,
@@ -226,14 +214,11 @@ export const sendMessage = async (
       },
     });
 
-    // Fire-and-forget push to receiver
-    try {
-      sendPushToUser(data.receiverId, {
-        title: 'New Message',
-        body: (data.subject || data.content).slice(0, 80) + ((data.subject || data.content).length > 80 ? '…' : ''),
-        url: appUrl(APP_ROUTES.messages),
-      });
-    } catch (_) {}
+    void sendPushToUsers([receiver.id], {
+      title: 'New Message',
+      body: preview(data),
+      url: appUrl(APP_ROUTES.messages),
+    });
 
     res.status(201).json(message);
   } catch (error) {
@@ -255,9 +240,22 @@ export const getMessages = async (
     const messages = await prisma.message.findMany({
       where,
       orderBy: { createdAt: 'desc' },
+      take: 300,
     });
 
-    res.json(messages);
+    const people = await prisma.user.findMany({
+      where: { id: { in: [...new Set(messages.flatMap((m) => [m.senderId, m.receiverId]))] } },
+      select: person,
+    });
+    const byId = new Map(people.map((u) => [u.id, { id: u.id, name: nameOf(u), role: u.role }]));
+
+    res.json(
+      messages.map((m) => ({
+        ...m,
+        sender: byId.get(m.senderId) ?? null,
+        receiver: byId.get(m.receiverId) ?? null,
+      }))
+    );
   } catch (error) {
     next(error);
   }
