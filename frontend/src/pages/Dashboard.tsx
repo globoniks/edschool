@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link, Navigate } from 'react-router-dom';
-import { AlertTriangle, BarChart3, Bell, Calendar, CheckCircle2, DollarSign, FileText, GraduationCap, Users } from 'lucide-react';
+import { AlertTriangle, BarChart3, Bell, Bus, Calendar, CheckCircle2, DollarSign, FileText, GraduationCap, Navigation, Users } from 'lucide-react';
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { clsx } from 'clsx';
 import api from '../lib/api';
@@ -121,6 +121,8 @@ export default function Dashboard() {
     can.canManageStudents() && { to: '/app/students', title: 'Students', text: 'Add or find a student', Icon: Users },
     can.canMarkAttendance() && { to: '/app/attendance', title: 'Mark attendance', text: 'Record daily attendance', Icon: Calendar },
     can.canCreateExams() && { to: '/app/exams', title: 'Exams', text: 'Schedule exams, enter marks', Icon: FileText },
+    can.canManageTransport() && { to: '/app/transport', title: 'Transport', text: 'Buses, routes and riders', Icon: Bus },
+    can.canViewBusTracking() && { to: '/app/transport/live', title: 'Live buses', text: 'See where the buses are', Icon: Navigation },
     can.canManageFees() && { to: '/app/fees', title: 'Fees', text: 'Add charges, record payments', Icon: DollarSign },
   ].filter((a): a is { to: string; title: string; text: string; Icon: typeof Users } => !!a);
 

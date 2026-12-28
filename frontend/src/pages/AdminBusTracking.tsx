@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { usePermissions } from '../hooks/usePermissions';
 
 type LiveBus = {
   busId: string;
@@ -52,6 +53,7 @@ type RouteStop = {
 };
 
 export default function AdminBusTracking() {
+  const { canManageTransport } = usePermissions();
   const { connected, subscribeToSchoolBuses } = useBusSocket();
   const { locations } = useBusTrackingStore();
   const [selectedBusId, setSelectedBusId] = useState<string | null>(null);
@@ -69,7 +71,8 @@ export default function AdminBusTracking() {
   const { data: studentsData } = useQuery<{ busNumber: string; students: BusStudent[] }>({
     queryKey: ['bus-students', selectedBusId],
     queryFn: () => api.get(`/trips/students/${selectedBusId}`).then((r) => r.data),
-    enabled: !!selectedBusId,
+    // Riders come with their parents' phone numbers, so only transport managers see them.
+    enabled: !!selectedBusId && canManageTransport(),
   });
 
   const selectedBusTrip = selectedBusId
@@ -125,7 +128,8 @@ export default function AdminBusTracking() {
       <div className="flex items-center justify-between mb-5">
         <div className="flex items-center gap-3">
           <Link
-            to="/app/transport"
+            to={canManageTransport() ? '/app/transport' : '/app/dashboard'}
+            aria-label="Back"
             className="p-2 rounded-xl hover:bg-gray-100 text-gray-500 transition-colors"
           >
             <ArrowLeft className="w-5 h-5" />
@@ -252,7 +256,7 @@ export default function AdminBusTracking() {
                 <div className="p-4">
                   <div className="relative pl-4">
                     <div className="absolute left-[7px] top-2 bottom-2 w-0.5 bg-indigo-100" />
-                    {stopMarkers.sort((a, b) => a.orderIndex - b.orderIndex).map((s, i) => (
+                    {[...stopMarkers].sort((a, b) => a.orderIndex - b.orderIndex).map((s, i) => (
                       <div key={s.id} className="relative flex items-center gap-3 py-1.5">
                         <div className="relative z-10 w-4 h-4 rounded-full bg-indigo-500 text-white text-[8px] font-bold flex items-center justify-center ring-2 ring-white flex-shrink-0">
                           {i + 1}

@@ -56,6 +56,7 @@ const navigation: { name: string; href: string; icon: typeof LayoutDashboard; sh
   { name: 'Teachers', href: '/app/teachers', icon: GraduationCap, show: (p) => p.canManageTeachers() },
   { name: 'Drivers', href: '/app/drivers', icon: Shield, show: (p) => p.canManageDrivers() },
   { name: 'Transport', href: '/app/transport', icon: Bus, show: (p) => p.canManageTransport() },
+  { name: 'Live buses', href: '/app/transport/live', icon: Navigation, show: (p) => p.canViewBusTracking() },
   { name: 'Attendance', href: '/app/attendance', icon: Calendar, show: (p) => p.canViewAttendance() },
   { name: 'Leave', href: '/app/leave', icon: CalendarOff, show: (p) => p.role === 'TEACHER' || p.canManageHR() },
   { name: 'Substitutions', href: '/app/substitutions', icon: Repeat, show: (p) => p.role === 'TEACHER' || p.canManageHR() || p.canManageAcademic() },
@@ -78,7 +79,7 @@ const navigation: { name: string; href: string; icon: typeof LayoutDashboard; sh
 ];
 
 /** Pages whose data the server refuses to anyone the menu hides them from. */
-const RESTRICTED = ['/app/fees', '/app/leave', '/app/drivers', '/app/transport', '/app/online-payments', '/app/billing', '/app/platform'];
+const RESTRICTED = ['/app/fees', '/app/leave', '/app/drivers', '/app/transport', '/app/transport/live', '/app/online-payments', '/app/billing', '/app/platform'];
 
 function getProfileHref(role: string | undefined): string {
   if (role === 'PARENT') return '/app/parent/profile';
@@ -98,10 +99,11 @@ export default function Layout() {
   const location = useLocation();
   const { user } = useAuthStore();
   const permissions = usePermissions();
-  const forbidden = navigation.some(
-    ({ href, show }) =>
-      RESTRICTED.includes(href) && (location.pathname === href || location.pathname.startsWith(`${href}/`)) && !show?.(permissions)
-  );
+  // The most specific entry decides: live tracking is open to people who can't manage transport.
+  const page = navigation
+    .filter(({ href }) => location.pathname === href || location.pathname.startsWith(`${href}/`))
+    .sort((a, b) => b.href.length - a.href.length)[0];
+  const forbidden = !!page && RESTRICTED.includes(page.href) && !page.show?.(permissions);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement>(null);

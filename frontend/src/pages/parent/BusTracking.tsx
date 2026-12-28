@@ -43,6 +43,7 @@ type ETAResponse = {
     name: string;
     distanceKm: number;
     etaMinutes: number;
+    passed: boolean;
   }[];
 };
 
@@ -59,6 +60,8 @@ export default function ParentBusTracking() {
         .get('/bus/tracking')
         .then((res) => res.data as TrackingResponse)
         .catch(() => null),
+    // The socket brings changes; this covers networks that block it.
+    refetchInterval: connected ? false : 15_000,
   });
 
   const children = (data?.children ?? []) as ChildBus[];
@@ -81,10 +84,10 @@ export default function ParentBusTracking() {
 
   const busId = activeChild?.bus?.id;
   const socketLoc = busId ? locations[busId] : undefined;
-  const isLive = socketLoc?.online || activeChild?.status === 'LIVE';
+  const isLive = connected && socketLoc ? socketLoc.online : activeChild?.status === 'LIVE';
 
   const busMarkers: BusMarker[] = [];
-  if (busId && (socketLoc || activeChild?.live)) {
+  if (busId && isLive) {
     busMarkers.push({
       busId,
       busNumber: activeChild?.bus?.busNumber ?? '',
@@ -244,12 +247,18 @@ export default function ParentBusTracking() {
                             <span className="text-sm text-gray-700">{stop.name}</span>
                           </div>
                           <div className="text-right">
-                            <span className="text-sm font-medium text-gray-900">
-                              {stop.etaMinutes} min
-                            </span>
-                            <span className="text-xs text-gray-500 ml-2">
-                              ({stop.distanceKm} km)
-                            </span>
+                            {stop.passed ? (
+                              <span className="text-sm text-gray-500">Passed</span>
+                            ) : (
+                              <>
+                                <span className="text-sm font-medium text-gray-900">
+                                  {stop.etaMinutes > 0 ? `${stop.etaMinutes} min` : 'Arriving'}
+                                </span>
+                                <span className="text-xs text-gray-500 ml-2">
+                                  ({stop.distanceKm} km)
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
                       ))}

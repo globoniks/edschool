@@ -37,6 +37,11 @@ export function usePermissions() {
     return hasPermission('manageTransport');
   };
 
+  /** Staff who may watch the buses; drivers hold the same permission for their own bus only. */
+  const canViewBusTracking = (): boolean => {
+    return canManageTransport() || (role === 'SUB_ADMIN' && hasPermission('viewBusTracking'));
+  };
+
   const canCreateHomework = (): boolean => {
     return role === 'TEACHER';
   };
@@ -117,6 +122,7 @@ export function usePermissions() {
     canManageFinance,
     canManageHR,
     canManageTransport,
+    canViewBusTracking,
     canCreateHomework,
     canMarkAttendance,
     canCreateExams,

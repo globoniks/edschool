@@ -58,8 +58,8 @@ export default function DriverDashboard() {
   const queryClient = useQueryClient();
   const { showSuccess, showError } = useToast();
   const { connected, sendLocationUpdate } = useBusSocket();
-  const [selectedBusId, setSelectedBusId] = useState('');
-  const [selectedRouteId, setSelectedRouteId] = useState('');
+  const [chosenBusId, setSelectedBusId] = useState('');
+  const [chosenRouteId, setSelectedRouteId] = useState('');
   const [showHistory, setShowHistory] = useState(false);
   const [currentPos, setCurrentPos] = useState<TrackedPosition | null>(null);
   const [gpsProblem, setGpsProblem] = useState<LocationProblem | null>(null);
@@ -70,9 +70,16 @@ export default function DriverDashboard() {
     queryFn: () => api.get('/trips/my-buses').then((r) => r.data),
   });
 
+  // Most drivers have one bus on one route: nothing to choose.
+  const selectedBusId = chosenBusId || (buses.length === 1 ? buses[0].id : '');
+  const busRoutes = buses.find((b) => b.id === selectedBusId)?.routes ?? [];
+  const selectedRouteId = chosenRouteId || (busRoutes.length === 1 ? busRoutes[0].id : '');
+
   const { data: activeTrip, isLoading: tripLoading } = useQuery<TripRecord | null>({
     queryKey: ['active-trip'],
     queryFn: () => api.get('/trips/active').then((r) => r.data),
+    // Stop sharing if the trip was closed elsewhere, such as when the bus is handed to another driver.
+    refetchInterval: (query) => (query.state.data ? 60_000 : false),
   });
 
   const { data: tripHistory = [] } = useQuery<TripRecord[]>({
@@ -129,7 +136,11 @@ export default function DriverDashboard() {
         // Timers are throttled once the app is in the background, but position
         // updates still arrive, so in the apps they drive the sending.
         if (isNativeApp && Date.now() - lastSentAt >= LOCATION_INTERVAL_MS) send();
-      }, setGpsProblem);
+      }, (problem) => {
+        setGpsProblem(problem);
+        // With permission withdrawn, repeating the last position would show a bus that isn't there.
+        if (problem === 'denied') latest = null;
+      });
 
       // A browser reports nothing while the bus stands still; resend on a timer.
       const timer = isNativeApp ? null : setInterval(send, LOCATION_INTERVAL_MS);
@@ -214,7 +225,8 @@ export default function DriverDashboard() {
         </div>
       </div>
 
-      {buses.length === 0 ? (
+      {/* A running trip comes first: a driver taken off the bus must still be able to end it. */}
+      {buses.length === 0 && activeTrip?.status !== 'IN_PROGRESS' ? (
         <EmptyState
           icon={<Bus className="w-16 h-16 text-gray-400" />}
           title="No bus assigned"
@@ -393,7 +405,7 @@ export default function DriverDashboard() {
                       className="w-full appearance-none bg-gray-50 border border-gray-300 rounded-xl px-4 py-3 text-sm font-medium pr-10 focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-primary-500 transition-colors"
                     >
                       <option value="">Select a route</option>
-                      {(buses.find((b) => b.id === selectedBusId)?.routes ?? []).map((r) => (
+                      {busRoutes.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.routeNumber} — {r.pickupPoint} → {r.dropPoint}
                         </option>

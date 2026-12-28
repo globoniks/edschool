@@ -93,7 +93,9 @@ export function useBusSocket() {
       speed?: number;
       heading?: number;
     }) => {
-      socketRef.current?.emit('driver:location-update', data);
+      // Volatile: out of coverage a position is dropped, not queued. The queue would
+      // replay the bus's old positions as current ones on reconnecting.
+      socketRef.current?.volatile.emit('driver:location-update', data);
     },
     [],
   );

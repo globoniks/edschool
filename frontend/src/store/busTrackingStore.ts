@@ -21,7 +21,8 @@ export interface NearStopEvent {
 }
 
 interface BusTrackingState {
-  locations: Record<string, BusLocationData>;
+  /** The latest word on each bus. One only ever reported offline has no position. */
+  locations: Record<string, Partial<BusLocationData> & { online: boolean }>;
   nearStops: NearStopEvent[];
   updateLocation: (busId: string, data: Omit<BusLocationData, 'online'>) => void;
   setBusOffline: (busId: string) => void;
@@ -42,16 +43,9 @@ export const useBusTrackingStore = create<BusTrackingState>((set) => ({
     })),
 
   setBusOffline: (busId) =>
-    set((state) => {
-      const existing = state.locations[busId];
-      if (!existing) return state;
-      return {
-        locations: {
-          ...state.locations,
-          [busId]: { ...existing, online: false },
-        },
-      };
-    }),
+    set((state) => ({
+      locations: { ...state.locations, [busId]: { ...state.locations[busId], online: false } },
+    })),
 
   addNearStop: (event) =>
     set((state) => ({

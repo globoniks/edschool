@@ -35,6 +35,8 @@ interface TodaysClass {
   startTime: string;
   endTime: string;
   room?: string;
+  /** Set when this is a substitution duty: who is away. */
+  coveringFor?: string | null;
   status: 'upcoming' | 'ongoing' | 'completed';
 }
 
@@ -516,6 +518,11 @@ export default function TeacherDashboard() {
                             Room: {cls.room}
                           </span>
                         )}
+                        {cls.coveringFor && (
+                          <span className="text-xs bg-amber-100 text-amber-900 px-2 py-1 rounded">
+                            Covering for {cls.coveringFor}
+                          </span>
+                        )}
                       </div>
                     </div>
                     {isCurrent && (
@@ -535,7 +542,7 @@ export default function TeacherDashboard() {
           <EmptyState
             icon={<Calendar className="w-16 h-16 text-gray-400" />}
             title="No classes today"
-            description="You have no scheduled classes for today"
+            description={dashboardData?.holiday ? `Holiday: ${dashboardData.holiday}` : 'You have no scheduled classes for today'}
           />
         )}
       </div>

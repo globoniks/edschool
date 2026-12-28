@@ -5,7 +5,8 @@ import type { Prisma } from '@prisma/client';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { getParentAccessibleClasses } from '../utils/permissions.js';
-import { assertInSchool } from '../utils/accessScope.js';
+import { assertInSchool, teacherIdOf } from '../utils/accessScope.js';
+import { schoolNow } from '../utils/schoolTime.js';
 import { zText } from '../utils/validation.js';
 
 /** Zero-padded 24-hour time, so that comparing the strings compares the times. */
@@ -20,6 +21,8 @@ const createTimetableSchema = z.object({
   endTime: zTime,
   room: zText,
   academicYear: z.string().trim().min(1),
+  /** Set once the user has confirmed: split groups and combined classes really do overlap. */
+  allowClash: z.boolean().optional(),
 });
 
 const slotInclude = {
@@ -46,16 +49,56 @@ async function checkSlot(
   }
 }
 
+/**
+ * 409 when the class or the teacher already has a lesson at that time. An edit
+ * checks only what it changes, so an overlap accepted earlier isn't raised again.
+ */
+async function assertNoClash(
+  schoolId: string,
+  slot: { classId: string; teacherId?: string | null; dayOfWeek: number; startTime: string; endTime: string },
+  { exceptId, checkClass = true, checkTeacher = true }: { exceptId?: string; checkClass?: boolean; checkTeacher?: boolean } = {}
+) {
+  const busy = [
+    ...(checkClass ? [{ classId: slot.classId }] : []),
+    ...(checkTeacher && slot.teacherId ? [{ teacherId: slot.teacherId }] : []),
+  ];
+  if (busy.length === 0) return;
+  const { academicYear } = await prisma.class.findUniqueOrThrow({ where: { id: slot.classId }, select: { academicYear: true } });
+  const clashes = await prisma.timetable.findMany({
+    where: {
+      schoolId,
+      id: { not: exceptId },
+      dayOfWeek: slot.dayOfWeek,
+      // Last year's classes keep their timetables; they are not taking up anyone's time now.
+      class: { academicYear },
+      startTime: { lt: slot.endTime },
+      endTime: { gt: slot.startTime },
+      OR: busy,
+    },
+    include: slotInclude,
+    orderBy: { startTime: 'asc' },
+  });
+  if (clashes.length === 0) return;
+  const className = (c: { name: string; section: string | null }) => [c.name, c.section].filter(Boolean).join(' - ');
+  const messages = clashes.map((c) =>
+    checkClass && c.classId === slot.classId
+      ? `${className(c.class)} already has ${c.subject.name} from ${c.startTime} to ${c.endTime}`
+      : `${c.teacher!.firstName} ${c.teacher!.lastName} already teaches ${className(c.class)} from ${c.startTime} to ${c.endTime}`
+  );
+  throw new AppError(`${messages.join('. ')}.`, 409);
+}
+
 export const createTimetable = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction
 ) => {
   try {
-    const data = createTimetableSchema.parse(req.body);
+    const { allowClash, ...data } = createTimetableSchema.parse(req.body);
     const schoolId = req.user!.schoolId;
 
     await checkSlot(schoolId, data);
+    if (!allowClash) await assertNoClash(schoolId, data);
 
     const timetable = await prisma.timetable.create({
       data: {
@@ -111,7 +154,11 @@ export const getTimetables = async (
       where.classId = classId as string;
     }
 
-    if (teacherId) {
+    if (teacherId === 'me') {
+      const own = await teacherIdOf(req);
+      if (!own) return res.json([]);
+      where.teacherId = own;
+    } else if (teacherId) {
       where.teacherId = teacherId as string;
     }
 
@@ -141,19 +188,30 @@ export const updateTimetable = async (
 ) => {
   try {
     const { id } = req.params;
-    const data = createTimetableSchema.partial().parse(req.body);
+    const { allowClash, ...data } = createTimetableSchema.partial().parse(req.body);
 
     const existing = await prisma.timetable.findFirst({ where: { id, schoolId: req.user!.schoolId } });
     if (!existing) {
       throw new AppError('Timetable entry not found', 404);
     }
-    await checkSlot(existing.schoolId, { ...existing, ...data });
+    const slot = { ...existing, ...data };
+    await checkSlot(existing.schoolId, slot);
+    const changed = (...keys: (keyof typeof data)[]) => keys.some((k) => data[k] !== undefined && data[k] !== existing[k]);
+    const newTime = changed('dayOfWeek', 'startTime', 'endTime');
+    const moved = newTime || changed('classId', 'teacherId');
+    if (!allowClash) {
+      await assertNoClash(existing.schoolId, slot, {
+        exceptId: id,
+        checkClass: newTime || changed('classId'),
+        checkTeacher: newTime || changed('teacherId'),
+      });
+    }
 
-    const timetable = await prisma.timetable.update({
-      where: { id },
-      data,
-      include: slotInclude,
-    });
+    const [timetable] = await prisma.$transaction([
+      prisma.timetable.update({ where: { id }, data, include: slotInclude }),
+      // Cover arranged for the old time or teacher no longer applies.
+      ...(moved ? [prisma.substitution.deleteMany({ where: { timetableId: id, date: { gte: schoolNow().today } } })] : []),
+    ]);
 
     res.json(timetable);
   } catch (error) {

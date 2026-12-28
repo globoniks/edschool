@@ -71,8 +71,13 @@ export function getAllLiveLocations(schoolId: string): LiveLocation[] {
   );
 }
 
+/** A trip still open after this long was forgotten: no school run lasts half a day. */
+const MAX_TRIP_MS = 12 * 60 * 60_000;
+export const forgottenSince = () => new Date(Date.now() - MAX_TRIP_MS);
+
 interface ActiveTrip {
   id: string;
+  startedAt: Date;
   busId: string;
   routeId: string;
   driverId: string;
@@ -86,15 +91,19 @@ const activeTrips = new Map<string, ActiveTrip>();
 /** The trip, if it is in progress and really this driver's. Looked up once, then cached until it ends. */
 async function activeTripOf(driverId: string, tripId: string, busId: string): Promise<ActiveTrip | null> {
   const cached = activeTrips.get(tripId);
-  if (cached) return cached.driverId === driverId && cached.busId === busId ? cached : null;
+  if (cached) {
+    const usable = cached.driverId === driverId && cached.busId === busId && cached.startedAt > forgottenSince();
+    return usable ? cached : null;
+  }
 
   const trip = await prisma.trip.findFirst({
-    where: { id: tripId, busId, driverId, status: 'IN_PROGRESS' },
-    select: { id: true, busId: true, routeId: true, route: { select: { stops: { orderBy: { orderIndex: 'asc' } } } } },
+    where: { id: tripId, busId, driverId, status: 'IN_PROGRESS', startedAt: { gt: forgottenSince() } },
+    select: { id: true, startedAt: true, busId: true, routeId: true, route: { select: { stops: { orderBy: { orderIndex: 'asc' } } } } },
   });
   if (!trip) return null;
   const active = {
     id: trip.id,
+    startedAt: trip.startedAt ?? new Date(),
     busId: trip.busId,
     routeId: trip.routeId,
     driverId,
@@ -116,6 +125,10 @@ export function finishTrip(tripId: string, busId: string) {
     announceOffline(busId, loc.schoolId);
   }
 }
+
+/** Whether the bus has been to this stop on its current trip and driven on. */
+export const hasPassedStop = (tripId: string, stopId: string, distanceKm: number): boolean =>
+  distanceKm > PROXIMITY_THRESHOLD_KM && !!activeTrips.get(tripId)?.notified.has(stopId);
 
 function announceOffline(busId: string, schoolId?: string) {
   const rooms = [`bus:${busId}`, ...(schoolId ? [`school-buses:${schoolId}`] : [])];
@@ -213,7 +226,9 @@ export function setupBusTracking(io: Server) {
       if (typeof busId !== 'string' || !(await canFollowBus(user, busId))) return;
       socket.join(`bus:${busId}`);
       const loc = liveLocations.get(busId);
+      // Answer either way: the trip may have ended while this viewer was disconnected.
       if (loc) socket.emit('bus:location', publicView(loc));
+      else socket.emit('bus:offline', { busId });
     }));
 
     socket.on('unsubscribe:bus', (busId: unknown) => {
@@ -226,7 +241,9 @@ export function setupBusTracking(io: Server) {
         user.role === 'SCHOOL_ADMIN' ||
         (user.role === 'SUB_ADMIN' &&
           ['manageTransport', 'viewBusTracking'].some((p) => user.permissions?.includes(p)));
-      if (allowed) socket.join(`school-buses:${user.schoolId}`);
+      if (!allowed) return;
+      socket.join(`school-buses:${user.schoolId}`);
+      for (const loc of getAllLiveLocations(user.schoolId)) socket.emit('bus:location', publicView(loc));
     });
 
     socket.on('disconnect', () => {
@@ -242,8 +259,13 @@ export function setupBusTracking(io: Server) {
 }
 
 const PROXIMITY_THRESHOLD_KM = 0.5;
-/** Used for estimates while the bus is standing or the phone reports no speed. */
+/** Used for estimates while the bus is standing, crawling, or the phone reports no speed. */
 const TYPICAL_SPEED_KMH = 30;
+const CRAWLING_KMH = 10;
+
+/** In a queue at 2 km/h the next stop is not an hour away. */
+export const estimateMinutes = (distanceKm: number, speedKmh: number | null): number =>
+  Math.round((distanceKm / (speedKmh && speedKmh > CRAWLING_KMH ? speedKmh : TYPICAL_SPEED_KMH)) * 60);
 
 function checkStopProximity(io: Server, trip: ActiveTrip, loc: LiveLocation) {
   for (const stop of trip.stops) {
@@ -252,7 +274,7 @@ function checkStopProximity(io: Server, trip: ActiveTrip, loc: LiveLocation) {
     if (dist > PROXIMITY_THRESHOLD_KM) continue;
 
     trip.notified.add(stop.id);
-    const etaMinutes = Math.round((dist / Math.max(loc.speed ?? 0, TYPICAL_SPEED_KMH / 3)) * 60);
+    const etaMinutes = estimateMinutes(dist, loc.speed);
     io.to(`bus:${trip.busId}`).emit('bus:near-stop', {
       busId: trip.busId,
       stopId: stop.id,

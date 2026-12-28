@@ -4,11 +4,34 @@ import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
 import { canFollowBus } from '../utils/accessScope.js';
-import { finishTrip, recordDriverPosition, getLiveLocation, getAllLiveLocations, haversineDistance } from '../socket/busTracking.js';
+import {
+  estimateMinutes, finishTrip, forgottenSince, getAllLiveLocations, getLiveLocation, hasPassedStop, haversineDistance, recordDriverPosition,
+} from '../socket/busTracking.js';
 
 /** 404 rather than 403, so ids of other schools' buses can't be probed. */
 async function requireBusAccess(req: AuthRequest, busId: string) {
   if (!(await canFollowBus(req.user!, busId))) throw new AppError('Bus not found', 404);
+}
+
+/**
+ * Close trips the driver forgot to end. Left open, opening the app the next day
+ * would share the driver's position from home as if the bus were running.
+ */
+async function closeForgottenTrips(driverId: string) {
+  const trips = await prisma.trip.findMany({
+    where: { driverId, status: 'IN_PROGRESS', startedAt: { lte: forgottenSince() } },
+    select: {
+      id: true, busId: true, startedAt: true,
+      locations: { orderBy: { recordedAt: 'desc' }, take: 1, select: { recordedAt: true } },
+    },
+  });
+  for (const trip of trips) {
+    await prisma.trip.update({
+      where: { id: trip.id },
+      data: { status: 'COMPLETED', endedAt: trip.locations[0]?.recordedAt ?? trip.startedAt },
+    });
+    finishTrip(trip.id, trip.busId);
+  }
 }
 
 const startTripSchema = z.object({
@@ -23,19 +46,27 @@ export const startTrip = async (req: AuthRequest, res: Response, next: NextFunct
     const data = startTripSchema.parse(req.body);
 
     const bus = await prisma.bus.findFirst({
-      where: { id: data.busId, schoolId, driverId },
+      where: { id: data.busId, schoolId, driverId, isActive: true },
     });
     if (!bus) throw new AppError('Bus not found or not assigned to you', 404);
 
     const route = await prisma.route.findFirst({
-      where: { id: data.routeId, schoolId, busId: data.busId },
+      where: { id: data.routeId, schoolId, busId: data.busId, isActive: true },
     });
     if (!route) throw new AppError('Route not found for this bus', 404);
 
+    await closeForgottenTrips(driverId);
     const activeTrip = await prisma.trip.findFirst({
       where: { driverId, status: 'IN_PROGRESS' },
     });
     if (activeTrip) throw new AppError('You already have an active trip. End it first.', 400);
+
+    // The bus was handed over while its previous driver's trip was still open.
+    const leftOpen = await prisma.trip.findMany({ where: { busId: data.busId, status: 'IN_PROGRESS' }, select: { id: true } });
+    for (const { id } of leftOpen) {
+      await prisma.trip.update({ where: { id }, data: { status: 'COMPLETED', endedAt: new Date() } });
+      finishTrip(id, data.busId);
+    }
 
     const trip = await prisma.trip.create({
       data: {
@@ -98,6 +129,7 @@ export const postDriverLocation = async (req: AuthRequest, res: Response, next: 
 export const getActiveTrip = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const driverId = req.user!.id;
+    await closeForgottenTrips(driverId);
 
     const trip = await prisma.trip.findFirst({
       where: { driverId, status: 'IN_PROGRESS' },
@@ -364,18 +396,17 @@ export const getETA = async (req: AuthRequest, res: Response, next: NextFunction
       return;
     }
 
-    const speed = loc.speed && loc.speed > 0 ? loc.speed : 30;
-
     const stops = trip.route.stops.map((stop) => {
       const dist = haversineDistance(loc.latitude, loc.longitude, stop.latitude, stop.longitude);
-      const etaMinutes = Math.round((dist / speed) * 60);
       return {
         id: stop.id,
         name: stop.name,
         latitude: stop.latitude,
         longitude: stop.longitude,
+        orderIndex: stop.orderIndex,
         distanceKm: Math.round(dist * 100) / 100,
-        etaMinutes,
+        etaMinutes: estimateMinutes(dist, loc.speed),
+        passed: hasPassedStop(loc.tripId, stop.id, dist),
       };
     });
 

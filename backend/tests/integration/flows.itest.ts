@@ -362,6 +362,48 @@ describe.skipIf(!TEST_DB)('daily flows', () => {
       expect((await api('GET', `/trips/live/${a.bus.id}`, { as: parent })).body.online).toBe(false);
     });
 
+    it('tells a viewer who reconnects after the trip that the bus is offline', async () => {
+      const rider = await open(parent);
+      const offline = nextEvent(rider, 'bus:offline', 3000);
+      rider.emit('subscribe:bus', a.bus.id);
+      expect(await offline).toMatchObject({ busId: a.bus.id });
+    });
+
+    it('closes a forgotten trip, hands a bus over, and keeps a bus on the road from being deleted', async () => {
+      const start = (as: string) => api('POST', '/trips/start', { as, body: { busId: a.bus.id, routeId: a.route.id } });
+      const send = (as: string, tripId: string) =>
+        api('POST', '/trips/location', { as, body: { busId: a.bus.id, tripId, latitude: 12.97, longitude: 77.59 } });
+
+      const old = (await start(driver)).body;
+      const yesterday = new Date(Date.now() - 20 * 3_600_000);
+      await prisma.trip.update({ where: { id: old.id }, data: { startedAt: yesterday } });
+      expect((await send(driver, old.id)).status).toBe(409);
+      expect((await api('GET', '/trips/active', { as: driver })).body).toBeNull();
+      expect(await prisma.trip.findUnique({ where: { id: old.id } })).toMatchObject({ status: 'COMPLETED', endedAt: yesterday });
+
+      const first = (await start(driver)).body;
+      expect((await send(driver, first.id)).status).toBe(204);
+      expect((await api('DELETE', `/transport/buses/${a.bus.id}`, { as: admin })).status).toBe(400);
+      expect((await api('DELETE', `/transport/routes/${a.route.id}`, { as: admin })).status).toBe(400);
+      // Beside the stop, then well past it, at walking pace.
+      await api('POST', '/trips/location', { as: driver, body: { busId: a.bus.id, tripId: first.id, latitude: 13.07, longitude: 77.59, speed: 2 } });
+      const eta = (await api('GET', `/trips/eta/${a.bus.id}`, { as: parent })).body.stops[0];
+      expect(eta).toMatchObject({ name: 'Gate', passed: true });
+      expect(eta.etaMinutes).toBeLessThan(30);
+
+      const relief = await prisma.user.create({
+        data: { email: `relief@${a.id}.test`, password: a.driverUser.password, role: 'DRIVER', schoolId: a.schoolId },
+      });
+      await prisma.bus.update({ where: { id: a.bus.id }, data: { driverId: relief.id } });
+      const reliefToken = await login(api, relief.email);
+      const second = await start(reliefToken);
+      expect(second.status).toBe(201);
+      expect((await send(driver, first.id)).status).toBe(409);
+      expect((await send(reliefToken, second.body.id)).status).toBe(204);
+      await api('PATCH', `/trips/${second.body.id}/end`, { as: reliefToken });
+      await prisma.bus.update({ where: { id: a.bus.id }, data: { driverId: a.driverUser.id } });
+    });
+
     it('refuses a socket whose account has been switched off', async () => {
       await prisma.user.update({ where: { id: a.otherParentUser.id }, data: { isActive: false } });
       const { default: jwt } = await import('jsonwebtoken');

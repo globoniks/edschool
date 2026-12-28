@@ -128,8 +128,10 @@ export default function BusMap({
       <div className={`${className} bg-gray-100 flex items-center justify-center border border-gray-200 rounded-lg`}>
         <div className="text-center text-gray-500 p-4">
           <MapPin className="w-8 h-8 mx-auto mb-2" />
-          <p className="text-sm font-medium">Map not configured</p>
-          <p className="text-xs mt-1">Set VITE_GOOGLE_MAPS_KEY in your environment</p>
+          <p className="text-sm font-medium">Map not available</p>
+          <p className="text-xs mt-1">
+            {import.meta.env.DEV ? 'Set VITE_GOOGLE_MAPS_KEY in frontend/.env' : 'The map has not been set up for this school yet.'}
+          </p>
         </div>
       </div>
     );

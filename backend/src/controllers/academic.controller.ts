@@ -98,9 +98,11 @@ export const getClasses = async (
           select: { id: true, firstName: true, lastName: true, employeeId: true },
         },
       },
-      orderBy: { name: 'asc' },
     });
 
+    // Class 3 before Class 10, which the database would put the other way round.
+    const byName = new Intl.Collator('en', { numeric: true });
+    classes.sort((a, b) => byName.compare(a.name, b.name) || byName.compare(a.section ?? '', b.section ?? ''));
     res.json(classes);
   } catch (error) {
     next(error);

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   TEST_DB, destroySchool, login, makeSchool, prisma, startServer, type Api, type School,
 } from './harness.js';
+import { schoolNow } from '../../src/utils/schoolTime.js';
 
 const DAY = 86_400_000;
 const iso = (d: Date) => d.toISOString().slice(0, 10);
@@ -19,13 +20,13 @@ describe.skipIf(!TEST_DB)('school operations', () => {
   let stop: () => void;
   let a: School;
   let b: School;
-  let admin: string, otherAdmin: string, teacher: string, parent: string, driver: string, hr: string;
+  let admin: string, otherAdmin: string, teacher: string, parent: string, driver: string, hr: string, otherTeacher: string;
 
   beforeAll(async () => {
     [a, b] = await Promise.all([makeSchool('oa'), makeSchool('ob')]);
     ({ api, stop } = await startServer());
-    [admin, otherAdmin, teacher, parent, driver, hr] = await Promise.all(
-      [a.admin, b.admin, a.teacherUser, a.parentUser, a.driverUser, a.hrUser].map((u) => login(api, u.email))
+    [admin, otherAdmin, teacher, parent, driver, hr, otherTeacher] = await Promise.all(
+      [a.admin, b.admin, a.teacherUser, a.parentUser, a.driverUser, a.hrUser, b.teacherUser].map((u) => login(api, u.email))
     );
   }, 60_000);
 
@@ -170,6 +171,63 @@ describe.skipIf(!TEST_DB)('school operations', () => {
       data: { schoolId: a.schoolId, timetableId: awaySlot.id, date: new Date(date), absentTeacherId: away.id, substituteTeacherId: a.teacher.id },
     });
     expect((await api('GET', '/substitutions/mine', { as: teacher })).body).toHaveLength(1);
+  });
+
+  it('timetable: warns about clashes, clears fields, and shows teachers their own week', async () => {
+    const slot = (extra: object) => ({
+      classId: b.cls.id, subjectId: b.subject.id, teacherId: null, dayOfWeek: 1, startTime: '09:30', endTime: '10:15', academicYear: '2026', ...extra,
+    });
+    const add = (extra: object) => api('POST', '/timetables', { as: otherAdmin, body: slot(extra) });
+    const edit = (id: string, body: object) => api('PATCH', `/timetables/${id}`, { as: otherAdmin, body });
+    await prisma.classSubject.create({ data: { classId: b.otherClass.id, subjectId: b.subject.id } });
+
+    // The harness lesson is Monday 09:00-10:00, class A, with this teacher.
+    const sameClass = await add({});
+    expect(sameClass.status).toBe(409);
+    expect(sameClass.body.error).toContain('already has Maths from 09:00 to 10:00');
+    const sameTeacher = await add({ classId: b.otherClass.id, teacherId: b.teacher.id });
+    expect(sameTeacher.status).toBe(409);
+    expect(sameTeacher.body.error).toContain('Tess ob already teaches');
+    expect((await add({ startTime: '10:00', endTime: '10:45' })).status).toBe(201); // back to back
+    const parallel = await add({ allowClash: true, teacherId: b.teacher.id });
+    expect(parallel.status).toBe(201);
+    // Taking the teacher off can't cause a clash, so the accepted overlap isn't questioned again.
+    expect((await edit(parallel.body.id, { teacherId: null })).status).toBe(200);
+
+    const other = (await add({ classId: b.otherClass.id, teacherId: b.teacher.id, dayOfWeek: 2, room: 'R1' })).body;
+    expect((await edit(other.id, { dayOfWeek: 1 })).status).toBe(409);
+    expect((await edit(other.id, { endTime: '09:00' })).status).toBe(400);
+    const mine = () => api('GET', '/timetables?teacherId=me', { as: otherTeacher }).then((r) => r.body.map((t: any) => t.id).sort());
+    expect(await mine()).toEqual([b.timetable.id, other.id].sort());
+
+    // Moving a lesson drops the cover arranged for it.
+    const substitute = await prisma.teacher.create({ data: { schoolId: b.schoolId, employeeId: `C-${b.id}`, firstName: 'Cover', lastName: 'ob' } });
+    await prisma.substitution.create({
+      data: { schoolId: b.schoolId, timetableId: other.id, date: new Date(nextMonday()), absentTeacherId: b.teacher.id, substituteTeacherId: substitute.id },
+    });
+    expect((await edit(other.id, { room: 'R2' })).status).toBe(200);
+    expect(await prisma.substitution.count({ where: { timetableId: other.id } })).toBe(1);
+    expect((await edit(other.id, { teacherId: null, room: null })).body).toMatchObject({ teacher: null, room: null });
+    expect(await prisma.substitution.count({ where: { timetableId: other.id } })).toBe(0);
+    expect(await mine()).toEqual([b.timetable.id]);
+  });
+
+  it('teacher dashboard: includes cover duties, and nothing on a holiday', async () => {
+    const { today, dayOfWeek } = schoolNow();
+    const colleague = await prisma.teacher.create({ data: { schoolId: b.schoolId, employeeId: `D-${b.id}`, firstName: 'Dora', lastName: 'ob' } });
+    const lesson = await prisma.timetable.create({
+      data: { schoolId: b.schoolId, classId: b.otherClass.id, subjectId: b.subject.id, teacherId: colleague.id, dayOfWeek, startTime: '15:00', endTime: '15:40', academicYear: '2026' },
+    });
+    await prisma.substitution.create({
+      data: { schoolId: b.schoolId, timetableId: lesson.id, date: today, absentTeacherId: colleague.id, substituteTeacherId: b.teacher.id },
+    });
+    await prisma.student.update({ where: { id: b.classmate.id }, data: { isActive: false } });
+    const dashboard = () => api('GET', '/teachers/dashboard', { as: otherTeacher }).then((r) => r.body);
+    const day = await dashboard();
+    expect(day.todaysClasses.find((c: any) => c.id === lesson.id)).toMatchObject({ coveringFor: 'Dora ob' });
+    expect(day.classes.find((c: any) => c.id === b.cls.id).studentCount).toBe(1);
+    await prisma.holiday.create({ data: { schoolId: b.schoolId, title: 'Founders day', date: today, type: 'HOLIDAY' } });
+    expect(await dashboard()).toMatchObject({ holiday: 'Founders day', todaysClasses: [] });
   });
 
   it('library: never lends more copies than it has', async () => {

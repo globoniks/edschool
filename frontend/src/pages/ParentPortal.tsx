@@ -29,7 +29,7 @@ export default function ParentPortal() {
   const { config, showFinance, showAlerts } = useRoleUI();
   const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
 
-  const { data: dashboardData, isLoading, isError, refetch } = useQuery({
+  const { data: dashboardData, isLoading, error, refetch } = useQuery({
     queryKey: ['parent-dashboard'],
     queryFn: () => api.get('/parents/dashboard').then((res) => res.data),
     enabled: user?.role === 'PARENT',
@@ -64,12 +64,25 @@ export default function ParentPortal() {
     );
   }
 
+  // New accounts are refused everywhere until the office links a child to them.
+  if ((error as { status?: number } | null)?.status === 403) {
+    return (
+      <RoleBasedLayout className="pb-20 md:pb-0">
+        <EmptyState
+          title="No child linked yet"
+          description="Please ask the school office to link your child to this account."
+          action={<button type="button" onClick={() => refetch()} className="btn btn-primary mt-4">Check again</button>}
+        />
+      </RoleBasedLayout>
+    );
+  }
+
   if (!dashboardData && !isLoading) {
     return (
       <RoleBasedLayout className="pb-20 md:pb-0">
         <EmptyState
-          variant={isError ? 'error' : 'default'}
-          title={isError ? 'Something went wrong' : 'No data available'}
+          variant={error ? 'error' : 'default'}
+          title={error ? 'Something went wrong' : 'No data available'}
           description="Unable to load dashboard data. Please try again later."
           action={
             <button

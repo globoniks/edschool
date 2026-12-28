@@ -44,12 +44,13 @@ export default function ParentTimetable() {
   });
 
   const { timeSlots, grid } = useMemo(() => {
-    if (!timetableEntries?.length) return { timeSlots: [] as string[], grid: {} as Record<string, Record<number, TimetableEntry>> };
+    if (!timetableEntries?.length) return { timeSlots: [] as string[], grid: {} as Record<string, Record<number, TimetableEntry[]>> };
     const slots = Array.from(new Set(timetableEntries.map((e) => `${e.startTime}-${e.endTime}`))).sort();
-    const grid: Record<string, Record<number, TimetableEntry>> = {};
+    // Several lessons can share a time, when a class splits into groups.
+    const grid: Record<string, Record<number, TimetableEntry[]>> = {};
     slots.forEach((slot) => { grid[slot] = {}; });
     timetableEntries.forEach((entry) => {
-      grid[`${entry.startTime}-${entry.endTime}`][entry.dayOfWeek] = entry;
+      (grid[`${entry.startTime}-${entry.endTime}`][entry.dayOfWeek] ??= []).push(entry);
     });
     return { timeSlots: slots, grid };
   }, [timetableEntries]);
@@ -129,11 +130,11 @@ export default function ParentTimetable() {
                         {start} – {end}
                       </td>
                       {days.map((dayOfWeek) => {
-                        const entry = grid[slot]?.[dayOfWeek];
+                        const entries = grid[slot]?.[dayOfWeek];
                         return (
                           <td key={dayOfWeek} className="px-4 py-3 text-sm text-gray-600">
-                            {entry ? (
-                              <div>
+                            {entries ? entries.map((entry) => (
+                              <div key={entry.id} className="mb-2 last:mb-0">
                                 <div className="font-medium text-gray-900">{entry.subject?.name ?? '—'}</div>
                                 {entry.teacher && (
                                   <div className="text-xs text-gray-500">
@@ -142,7 +143,7 @@ export default function ParentTimetable() {
                                 )}
                                 {entry.room && <div className="text-xs text-gray-500">{entry.room}</div>}
                               </div>
-                            ) : (
+                            )) : (
                               '—'
                             )}
                           </td>

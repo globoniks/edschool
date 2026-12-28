@@ -9,13 +9,21 @@ import { FormField, Input, Select } from '../components/FormField';
 import LoadingSpinner from '../components/LoadingSpinner';
 import ConfirmDialog from '../components/ConfirmDialog';
 
+/** In place of a class id: the signed-in teacher's own week, across classes. */
+const MY_LESSONS = 'mine';
+
+const thisYear = () => new Date().getFullYear().toString();
+
 export default function Timetable() {
   const { user } = useAuthStore();
   const { canManageTimetable } = usePermissions();
   const queryClient = useQueryClient();
   const { showSuccess, showError } = useToast();
   const isParent = user?.role === 'PARENT';
-  const [classId, setClassId] = useState('');
+  const isTeacher = user?.role === 'TEACHER';
+  const [classId, setClassId] = useState(isTeacher ? MY_LESSONS : '');
+  /** The lesson as submitted, waiting for the user to confirm a clash. */
+  const [clash, setClash] = useState<{ message: string; retry: () => void } | null>(null);
   const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
   const [slotModalOpen, setSlotModalOpen] = useState(false);
   const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
@@ -28,7 +36,7 @@ export default function Timetable() {
     startTime: '09:00',
     endTime: '10:00',
     room: '',
-    academicYear: new Date().getFullYear().toString(),
+    academicYear: thisYear(),
   });
 
   // For parents, fetch their children's data
@@ -68,14 +76,14 @@ export default function Timetable() {
 
   const { data: timetableData, isLoading } = useQuery({
     queryKey: ['timetable', classId],
-    queryFn: () => api.get(`/timetables?classId=${classId}`).then((res) => res.data),
+    queryFn: () => api.get('/timetables', { params: classId === MY_LESSONS ? { teacherId: 'me' } : { classId } }).then((res) => res.data),
     enabled: !!classId,
   });
 
-  const { data: subjects } = useQuery({
-    queryKey: ['subjects'],
-    queryFn: () => api.get('/academic/subjects').then((res) => res.data),
-    enabled: slotModalOpen,
+  const { data: classSubjects } = useQuery<{ subject: { id: string; name: string }; teacher: { id: string } | null }[]>({
+    queryKey: ['class-subjects', slotForm.classId],
+    queryFn: () => api.get(`/academic/classes/${slotForm.classId}/subjects`).then((res) => res.data),
+    enabled: slotModalOpen && !!slotForm.classId,
   });
 
   const { data: teachersData } = useQuery({
@@ -89,11 +97,15 @@ export default function Timetable() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['timetable', classId] });
       setSlotModalOpen(false);
-      resetSlotForm();
+      setClash(null);
       showSuccess('Timetable slot added');
     },
-    onError: (error: any) => {
-      showError(error?.message || 'Failed to add slot');
+    onError: (error: any, data) => {
+      if (error?.status === 409) {
+        setClash({ message: error.message, retry: () => createSlotMutation.mutate({ ...data, allowClash: true }) });
+      } else {
+        showError(error?.message || 'Failed to add slot');
+      }
     },
   });
 
@@ -103,11 +115,15 @@ export default function Timetable() {
       queryClient.invalidateQueries({ queryKey: ['timetable', classId] });
       setSlotModalOpen(false);
       setEditingSlotId(null);
-      resetSlotForm();
+      setClash(null);
       showSuccess('Slot updated');
     },
-    onError: (error: any) => {
-      showError(error?.message || 'Failed to update slot');
+    onError: (error: any, data) => {
+      if (error?.status === 409) {
+        setClash({ message: error.message, retry: () => updateSlotMutation.mutate({ ...data, allowClash: true }) });
+      } else {
+        showError(error?.message || 'Failed to update slot');
+      }
     },
   });
 
@@ -123,30 +139,19 @@ export default function Timetable() {
     },
   });
 
-  const resetSlotForm = () => {
-    setSlotForm({
-      classId: classId || '',
-      subjectId: '',
-      teacherId: '',
-      dayOfWeek: 1,
-      startTime: '09:00',
-      endTime: '10:00',
-      room: '',
-      academicYear: new Date().getFullYear().toString(),
-    });
-  };
+  const yearOf = (id: string): string => classes?.find((c: any) => c.id === id)?.academicYear || thisYear();
 
   const openAddSlot = () => {
     setEditingSlotId(null);
     setSlotForm({
-      classId: classId || '',
+      classId,
       subjectId: '',
       teacherId: '',
       dayOfWeek: 1,
       startTime: '09:00',
       endTime: '10:00',
       room: '',
-      academicYear: new Date().getFullYear().toString(),
+      academicYear: yearOf(classId),
     });
     setSlotModalOpen(true);
   };
@@ -161,13 +166,16 @@ export default function Timetable() {
       startTime: slot.startTime?.slice(0, 5) || '09:00',
       endTime: slot.endTime?.slice(0, 5) || '10:00',
       room: slot.room || '',
-      academicYear: slot.academicYear || new Date().getFullYear().toString(),
+      academicYear: slot.academicYear || yearOf(slot.classId),
     });
     setSlotModalOpen(true);
   };
 
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-  const dayNumbers = [0, 1, 2, 3, 4, 5, 6];
+  // Monday to Friday always; weekend columns only when there are lessons.
+  const dayNumbers = [1, 2, 3, 4, 5, 6, 0].filter(
+    (d) => (d >= 1 && d <= 5) || timetableData?.some((t: any) => t.dayOfWeek === d)
+  );
 
   // Group timetable by day
   const timetableByDay: Record<number, any[]> = {};
@@ -234,7 +242,7 @@ export default function Timetable() {
           <>
             <label className="block text-sm font-medium text-gray-700 mb-2">Select Class</label>
             <select value={classId} onChange={(e) => setClassId(e.target.value)} className="input">
-              <option value="">Select Class</option>
+              {isTeacher ? <option value={MY_LESSONS}>My lessons</option> : <option value="">Select Class</option>}
               {classes?.map((cls: any) => (
                 <option key={cls.id} value={cls.id}>
                   {cls.name} {cls.section ? `- ${cls.section}` : ''}
@@ -257,7 +265,7 @@ export default function Timetable() {
                     <th className="sticky left-0 bg-gray-50 z-10 px-2 sm:px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b">
                       Time
                     </th>
-                    {days.map((day) => (
+                    {dayNumbers.map((d) => days[d]).map((day) => (
                       <th key={day} className="px-2 sm:px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b">
                         {day.substring(0, 3)}
                       </th>
@@ -274,20 +282,25 @@ export default function Timetable() {
                         </td>
                         {dayNumbers.map((dayNum) => {
                           const dayItems = timetableByDay[dayNum] || [];
-                          const item = dayItems.find(
+                          // Usually one; more when a class splits into groups.
+                          const items = dayItems.filter(
                             (t: any) => t.startTime === startTime && t.endTime === endTime
                           );
                           return (
                             <td key={dayNum} className="px-2 sm:px-4 py-3">
-                              {item ? (
-                                <div className="bg-primary-50 border border-primary-200 rounded p-1.5 sm:p-2">
+                              {items.length > 0 ? items.map((item: any) => (
+                                <div key={item.id} className="bg-primary-50 border border-primary-200 rounded p-1.5 sm:p-2 mb-1 last:mb-0">
                                   <p className="font-medium text-xs sm:text-sm">{item.subject?.name}</p>
-                                  <p className="text-xs text-gray-600 hidden sm:block">{item.teacher?.firstName} {item.teacher?.lastName}</p>
+                                  {classId === MY_LESSONS ? (
+                                    <p className="text-xs text-gray-600">{item.class?.name}{item.class?.section ? ` - ${item.class.section}` : ''}</p>
+                                  ) : (
+                                    <p className="text-xs text-gray-600 hidden sm:block">{item.teacher?.firstName} {item.teacher?.lastName}</p>
+                                  )}
                                   {item.room && (
                                     <p className="text-xs text-gray-500 hidden sm:block">Room: {item.room}</p>
                                   )}
                                 </div>
-                              ) : (
+                              )) : (
                                 <div className="text-gray-300 text-xs sm:text-base">-</div>
                               )}
                             </td>
@@ -303,7 +316,7 @@ export default function Timetable() {
         </div>
       ) : classId ? (
         <div className="card">
-          <p className="text-gray-500 text-center py-12">No timetable found for this class</p>
+          <p className="text-gray-500 text-center py-12">{classId === MY_LESSONS ? 'You have no lessons on the timetable yet' : 'No timetable found for this class'}</p>
           {canManageTimetable() && !isParent && (
             <div className="text-center">
               <button onClick={openAddSlot} className="btn btn-primary">Add first slot</button>
@@ -340,10 +353,10 @@ export default function Timetable() {
                     <td className="py-2 px-2">{slot.teacher ? `${slot.teacher.firstName} ${slot.teacher.lastName}` : '-'}</td>
                     <td className="py-2 px-2">{slot.room || '-'}</td>
                     <td className="py-2 px-2">
-                      <button onClick={() => openEditSlot(slot)} className="text-primary-600 hover:text-primary-700 mr-2">
+                      <button aria-label={`Edit ${slot.subject?.name}, ${days[slot.dayOfWeek]} ${slot.startTime}`} onClick={() => openEditSlot(slot)} className="text-primary-600 hover:text-primary-700 mr-2">
                         <Pencil className="w-4 h-4 inline" />
                       </button>
-                      <button onClick={() => setDeleteSlotConfirm({ id: slot.id, label: `${slot.subject?.name} ${slot.startTime}` })} className="text-red-600 hover:text-red-700">
+                      <button aria-label={`Remove ${slot.subject?.name}, ${days[slot.dayOfWeek]} ${slot.startTime}`} onClick={() => setDeleteSlotConfirm({ id: slot.id, label: `${slot.subject?.name} ${slot.startTime}` })} className="text-red-600 hover:text-red-700">
                         <Trash2 className="w-4 h-4 inline" />
                       </button>
                     </td>
@@ -370,11 +383,12 @@ export default function Timetable() {
                 const payload = {
                   classId: slotForm.classId,
                   subjectId: slotForm.subjectId,
-                  teacherId: slotForm.teacherId || undefined,
+                  // Blank clears the field when editing.
+                  teacherId: slotForm.teacherId || null,
                   dayOfWeek: slotForm.dayOfWeek,
                   startTime: slotForm.startTime,
                   endTime: slotForm.endTime,
-                  room: slotForm.room || undefined,
+                  room: slotForm.room || null,
                   academicYear: slotForm.academicYear,
                 };
                 if (editingSlotId) {
@@ -389,7 +403,7 @@ export default function Timetable() {
                 <Select
                   required
                   value={slotForm.classId}
-                  onChange={(e) => setSlotForm({ ...slotForm, classId: e.target.value })}
+                  onChange={(e) => setSlotForm({ ...slotForm, classId: e.target.value, subjectId: '', teacherId: '', academicYear: yearOf(e.target.value) })}
                 >
                   <option value="">Select class</option>
                   {classes?.map((cls: any) => (
@@ -401,13 +415,21 @@ export default function Timetable() {
                 <Select
                   required
                   value={slotForm.subjectId}
-                  onChange={(e) => setSlotForm({ ...slotForm, subjectId: e.target.value })}
+                  onChange={(e) => {
+                    const assigned = classSubjects?.find((cs) => cs.subject.id === e.target.value);
+                    setSlotForm({ ...slotForm, subjectId: e.target.value, teacherId: assigned?.teacher?.id ?? '' });
+                  }}
                 >
                   <option value="">Select subject</option>
-                  {subjects?.map((subj: any) => (
-                    <option key={subj.id} value={subj.id}>{subj.name}</option>
+                  {classSubjects?.map(({ subject }) => (
+                    <option key={subject.id} value={subject.id}>{subject.name}</option>
                   ))}
                 </Select>
+                {classSubjects?.length === 0 && (
+                  <p className="text-sm text-gray-600 mt-1">
+                    This class has no subjects yet. Assign them under Academic, in the class setup.
+                  </p>
+                )}
               </FormField>
               <FormField label="Teacher (optional)">
                 <Select
@@ -472,6 +494,20 @@ export default function Timetable() {
             </form>
           </div>
         </div>
+      )}
+
+      {clash && (
+        <ConfirmDialog
+          isOpen
+          onClose={() => setClash(null)}
+          onConfirm={clash.retry}
+          title="This overlaps another lesson"
+          message={`${clash.message} Keep both only if the class splits into groups or classes are taught together.`}
+          confirmText="Keep both"
+          cancelText="Go back"
+          variant="warning"
+          isLoading={createSlotMutation.isPending || updateSlotMutation.isPending}
+        />
       )}
 
       {deleteSlotConfirm && (

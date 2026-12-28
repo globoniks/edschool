@@ -347,31 +347,36 @@ export const getTeacherDashboard = async (
       include: {
         _count: {
           select: {
-            students: true,
+            students: { where: { isActive: true } },
           },
         },
       },
-      orderBy: [
-        { name: 'asc' },
-        { section: 'asc' },
-      ],
     });
+
+    const byName = new Intl.Collator('en', { numeric: true });
+    classes.sort((a, b) => byName.compare(a.name, b.name) || byName.compare(a.section ?? '', b.section ?? ''));
 
     // Get today's classes from timetable
     const { today, dayOfWeek, time: currentTime } = schoolNow();
 
-    const todaysTimetable = await prisma.timetable.findMany({
-      where: {
-        teacherId: teacher.id,
-        dayOfWeek,
-        schoolId,
-      },
-      include: {
-        class: true,
-        subject: true,
-      },
-      orderBy: { startTime: 'asc' },
-    });
+    const slotInclude = { class: true, subject: true };
+    const [ownLessons, covering, holiday] = await Promise.all([
+      prisma.timetable.findMany({ where: { teacherId: teacher.id, dayOfWeek, schoolId }, include: slotInclude }),
+      prisma.substitution.findMany({
+        where: { schoolId, substituteTeacherId: teacher.id, date: today },
+        include: { timetable: { include: slotInclude }, absentTeacher: { select: { firstName: true, lastName: true } } },
+      }),
+      prisma.holiday.findFirst({
+        where: { schoolId, type: 'HOLIDAY', isFullDay: true, date: { gte: today, lt: new Date(today.getTime() + 86_400_000) } },
+        select: { title: true },
+      }),
+    ]);
+    const todaysTimetable = holiday
+      ? []
+      : [
+          ...ownLessons.map((slot) => ({ ...slot, coveringFor: null as string | null })),
+          ...covering.map((s) => ({ ...s.timetable, coveringFor: `${s.absentTeacher.firstName} ${s.absentTeacher.lastName}` })),
+        ].sort((a, b) => a.startTime.localeCompare(b.startTime));
 
     const todaysClasses = todaysTimetable.map((tt) => {
       const isUpcoming = tt.startTime > currentTime;
@@ -391,6 +396,7 @@ export const getTeacherDashboard = async (
         startTime: tt.startTime,
         endTime: tt.endTime,
         room: tt.room,
+        coveringFor: tt.coveringFor,
         status: isOngoing ? 'ongoing' : isUpcoming ? 'upcoming' : 'completed',
       };
     });
@@ -434,6 +440,7 @@ export const getTeacherDashboard = async (
         studentCount: cls._count.students,
       })),
       todaysClasses,
+      holiday: holiday?.title ?? null,
       stats: {
         totalClasses: classes.length,
         todaysClassesCount: todaysClasses.length,

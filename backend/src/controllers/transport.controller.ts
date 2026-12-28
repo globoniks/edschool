@@ -5,6 +5,7 @@ import { AuthRequest } from '../middleware/auth.middleware.js';
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
 import { zText } from '../utils/validation.js';
+import { forgottenSince } from '../socket/busTracking.js';
 
 function getSchoolId(req: AuthRequest): string {
   const schoolId = req.user!.schoolId;
@@ -22,13 +23,22 @@ async function assertDriver(schoolId: string, driverId: string | null | undefine
   if (!driver) throw new AppError('Driver not found or inactive', 404);
 }
 
+/** Deleting a bus or route deletes its trips, so not while one is on the road. */
+async function assertNotOnTrip(trip: { busId: string } | { routeId: string }) {
+  const running = await prisma.trip.findFirst({
+    where: { ...trip, status: 'IN_PROGRESS', startedAt: { gt: forgottenSince() } },
+    select: { id: true },
+  });
+  if (running) throw new AppError('A trip is in progress. Ask the driver to end it first.', 400);
+}
+
 // --- Buses ---
 const createBusSchema = z.object({
   busNumber: z.string().min(1),
   driverName: z.string().min(1),
   driverPhone: zText,
   driverId: zText,
-  capacity: z.number().int().positive().optional(),
+  capacity: z.number().int().positive().nullable().optional(),
   isActive: z.boolean().optional(),
 });
 
@@ -99,6 +109,7 @@ export const deleteBus = async (req: AuthRequest, res: Response, next: NextFunct
     const { id } = req.params;
     const bus = await prisma.bus.findFirst({ where: { id, schoolId } });
     if (!bus) throw new AppError('Bus not found', 404);
+    await assertNotOnTrip({ busId: id });
     await prisma.bus.delete({ where: { id } });
     res.status(204).send();
   } catch (error) {
@@ -223,6 +234,7 @@ export const deleteRoute = async (req: AuthRequest, res: Response, next: NextFun
     const { id } = req.params;
     const route = await prisma.route.findFirst({ where: { id, schoolId } });
     if (!route) throw new AppError('Route not found', 404);
+    await assertNotOnTrip({ routeId: id });
     await prisma.route.delete({ where: { id } });
     res.status(204).send();
   } catch (error) {

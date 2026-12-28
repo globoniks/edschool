@@ -56,6 +56,8 @@ type AssignmentRecord = {
   studentId: string;
   transportMode: 'BUS' | 'PARENT_PICKUP';
   routeId: string | null;
+  pickupPoint: string | null;
+  dropPoint: string | null;
   student: { id: string; firstName: string; lastName: string; admissionNumber: string; class?: { name: string } | null };
   route?: RouteRecord | null;
 };
@@ -97,7 +99,7 @@ export default function Transport() {
 
   /* ── Assignment state ── */
   const [assignModalOpen, setAssignModalOpen] = useState(false);
-  const [assignForm, setAssignForm] = useState({ studentId: '', transportMode: 'BUS' as 'BUS' | 'PARENT_PICKUP', busId: '', routeId: '' });
+  const [assignForm, setAssignForm] = useState({ studentId: '', transportMode: 'BUS' as 'BUS' | 'PARENT_PICKUP', busId: '', routeId: '', pickupPoint: '', dropPoint: '' });
   const [assignDeleteId, setAssignDeleteId] = useState<string | null>(null);
 
   /* ── Queries ── */
@@ -166,7 +168,7 @@ export default function Transport() {
 
   /* ── Assignment mutations ── */
   const createAssignMut = useMutation({
-    mutationFn: (body: { studentId: string; transportMode: 'BUS' | 'PARENT_PICKUP'; routeId?: string }) =>
+    mutationFn: (body: { studentId: string; transportMode: 'BUS' | 'PARENT_PICKUP'; routeId?: string; pickupPoint?: string; dropPoint?: string }) =>
       api.post('/transport/assignments', body),
     onSuccess: () => { inv('assignments'); setAssignModalOpen(false); showSuccess('Assignment created'); },
     onError: (e: any) => showError(e?.message || 'Failed'),
@@ -206,14 +208,14 @@ export default function Transport() {
       ? {}
       : {
           driverName: sel ? `${sel.firstName} ${sel.lastName}` : 'Unassigned',
-          driverPhone: sel?.phone || undefined,
+          driverPhone: sel?.phone ?? null,
           driverId: busForm.driverId || null,
         };
     if (!busForm.busNumber.trim()) { showError('Enter the bus number'); return; }
     const payload: Record<string, unknown> = {
       busNumber: busForm.busNumber.trim(),
       ...driver,
-      capacity: busForm.capacity ? parseInt(busForm.capacity, 10) : undefined,
+      capacity: busForm.capacity ? parseInt(busForm.capacity, 10) : null,
       isActive: busForm.isActive,
     };
     if (busEditId) updateBusMut.mutate({ id: busEditId, ...payload });
@@ -290,7 +292,11 @@ export default function Transport() {
     createAssignMut.mutate({
       studentId: assignForm.studentId,
       transportMode: assignForm.transportMode,
-      routeId: assignForm.transportMode === 'BUS' ? assignForm.routeId : undefined,
+      ...(assignForm.transportMode === 'BUS' && {
+        routeId: assignForm.routeId,
+        pickupPoint: assignForm.pickupPoint,
+        dropPoint: assignForm.dropPoint,
+      }),
     });
   };
 
@@ -300,6 +306,8 @@ export default function Transport() {
   const routesForSelectedBus = assignForm.busId
     ? routes.filter((r) => r.isActive && r.busId === assignForm.busId)
     : [];
+
+  const stopsOnRoute = routes.find((r) => r.id === assignForm.routeId)?.stops ?? [];
 
   const assignmentsByBus = (() => {
     const grouped = new Map<string, { bus: BusRecord | null; items: AssignmentRecord[] }>();
@@ -455,7 +463,7 @@ export default function Transport() {
         icon={<Users className="w-5 h-5 text-orange-500" />}
         title="Student Transport"
         count={assignments.length}
-        action={<Btn onClick={() => { setAssignForm({ studentId: '', transportMode: 'BUS', busId: '', routeId: '' }); setAssignModalOpen(true); }} disabled={availableStudents.length === 0}><Plus className="w-4 h-4" /> Assign Student</Btn>}
+        action={<Btn onClick={() => { setAssignForm({ studentId: '', transportMode: 'BUS', busId: '', routeId: '', pickupPoint: '', dropPoint: '' }); setAssignModalOpen(true); }} disabled={availableStudents.length === 0}><Plus className="w-4 h-4" /> Assign Student</Btn>}
         loading={assignmentsLoading}
         empty={assignments.length === 0}
         emptyMsg="Assign students to a bus so their parents can track live location"
@@ -494,6 +502,7 @@ export default function Transport() {
                         {a.transportMode === 'BUS' && a.route && (
                           <> &middot; <span className="text-primary-600">{a.route.routeNumber}</span></>
                         )}
+                        {(a.pickupPoint || a.dropPoint) && <> &middot; {[a.pickupPoint, a.dropPoint].filter(Boolean).join(' → ')}</>}
                       </p>
                     </div>
                     <IconBtn onClick={() => setAssignDeleteId(a.id)} label="Remove" danger><Trash2 className="w-4 h-4" /></IconBtn>
@@ -656,7 +665,7 @@ export default function Transport() {
             </Select>
           </FormField>
           <FormField label="Transport Mode" required>
-            <Select value={assignForm.transportMode} onChange={(e) => setAssignForm((f) => ({ ...f, transportMode: e.target.value as 'BUS' | 'PARENT_PICKUP', busId: '', routeId: '' }))}>
+            <Select value={assignForm.transportMode} onChange={(e) => setAssignForm((f) => ({ ...f, transportMode: e.target.value as 'BUS' | 'PARENT_PICKUP', busId: '', routeId: '', pickupPoint: '', dropPoint: '' }))}>
               <option value="BUS">School Bus</option>
               <option value="PARENT_PICKUP">Parent Pick Up</option>
             </Select>
@@ -664,7 +673,7 @@ export default function Transport() {
           {assignForm.transportMode === 'BUS' && (
             <>
               <FormField label="Bus" required>
-                <Select value={assignForm.busId} onChange={(e) => setAssignForm((f) => ({ ...f, busId: e.target.value, routeId: '' }))}>
+                <Select value={assignForm.busId} onChange={(e) => setAssignForm((f) => ({ ...f, busId: e.target.value, routeId: '', pickupPoint: '', dropPoint: '' }))}>
                   <option value="">Select a bus</option>
                   {buses.filter((b) => b.isActive).map((b) => {
                     const cnt = studentCountByBus.get(b.id) || 0;
@@ -678,7 +687,7 @@ export default function Transport() {
               </FormField>
               {assignForm.busId && (
                 <FormField label="Route" required>
-                  <Select value={assignForm.routeId} onChange={(e) => setAssignForm((f) => ({ ...f, routeId: e.target.value }))}>
+                  <Select value={assignForm.routeId} onChange={(e) => setAssignForm((f) => ({ ...f, routeId: e.target.value, pickupPoint: '', dropPoint: '' }))}>
                     <option value="">Select a route</option>
                     {routesForSelectedBus.map((r) => (
                       <option key={r.id} value={r.id}>{r.routeNumber} ({r.pickupPoint} → {r.dropPoint})</option>
@@ -688,6 +697,23 @@ export default function Transport() {
                     <p className="text-xs text-amber-600 mt-1">No routes linked to this bus. <span className="underline cursor-pointer" onClick={() => { setAssignModalOpen(false); openCreateRoute(); }}>Create a route first.</span></p>
                   )}
                 </FormField>
+              )}
+              {stopsOnRoute.length > 0 && (
+                <div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {([['pickupPoint', 'Pick-up stop'], ['dropPoint', 'Drop-off stop']] as const).map(([field, label]) => (
+                      <FormField key={field} label={label}>
+                        <Select value={assignForm[field]} onChange={(e) => setAssignForm((f) => ({ ...f, [field]: e.target.value }))}>
+                          <option value="">Not set</option>
+                          {stopsOnRoute.map((s) => <option key={s.id} value={s.name}>{s.name}</option>)}
+                        </Select>
+                      </FormField>
+                    ))}
+                  </div>
+                  <p className="text-xs text-gray-600">
+                    Parents are told when the bus nears these stops. With neither set, they are told at every stop.
+                  </p>
+                </div>
               )}
             </>
           )}
